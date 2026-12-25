@@ -13,6 +13,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from imageio_ffmpeg import get_ffmpeg_exe
 
+import provider
 from links import extract_link
 
 MAX_BYTES = 49_000_000
@@ -45,6 +46,22 @@ class MediaError(Exception):
 
 class _AudioError(MediaError):
     """An expected failure of a strict /sound request."""
+
+
+class _TryBackup(_AudioError):
+    """The primary source did not provide a usable public rendition."""
+
+
+BACKUP_ERRORS = {
+    "unsupported": "Для OGInstagram нужна прямая ссылка на публичный ролик.",
+    "rate_limit": "Слишком много запросов к OGInstagram. Попробуй позже.",
+    "unavailable": "OGInstagram не нашёл доступную копию этой публикации.",
+    "too_large": TOO_BIG,
+    "no_sound": "В копии OGInstagram не удалось подтвердить звук.",
+    "wrong_length": "Длина копии OGInstagram не совпала с исходным роликом.",
+    "not_video": "OGInstagram не вернул MP4 с видео.",
+    "timeout": "OGInstagram не успел ответить. Попробуй позже.",
+}
 
 
 async def resolve_share(link: str) -> str:
@@ -116,9 +133,10 @@ async def _fetch(command: list[str], folder: Path, env: dict[str, str]) -> tuple
 async def download(
     link: str, folder: Path, *, on_compress: Callable[[], Awaitable[None]] | None = None,
     sound: bool = False, on_audio_notice: Callable[[str], Awaitable[None]] | None = None,
+    backup: bool = False,
 ) -> Path:
-    if sound and not link.startswith(INSTAGRAM):
-        raise MediaError("Команда /sound работает со ссылками на видео из Instagram.")
+    if (sound or backup) and not link.startswith(INSTAGRAM):
+        raise MediaError("Для этой команды нужна ссылка на видео из Instagram.")
     if link.startswith(SHARE):
         try:
             link = await resolve_share(link)
@@ -126,6 +144,80 @@ async def download(
             raise MediaError(UNAVAILABLE) from None
 
     env = _media_env()
+    if backup:
+        return await _backup_media(link, folder, env, on_compress, on_audio_notice)
+    try:
+        return await _primary(link, folder, env, sound, on_compress, on_audio_notice)
+    except _TryBackup as failure:
+        # One alternate request per message. Never retry an access or rights denial.
+        original = folder / "clip.mp4"
+        try:
+            return await _backup_media(link, folder, env, on_compress, on_audio_notice,
+                                       reference=original if original.is_file() else None)
+        except MediaError as second:
+            if sound or not original.is_file() or not 0 < original.stat().st_size <= MAX_BYTES:
+                raise MediaError(f"{failure} {second}") from None
+            if on_audio_notice:
+                await on_audio_notice(f"В исходном MP4 звук не подтверждён. {second}")
+            return original
+
+
+async def _backup_media(
+    link: str, folder: Path, env: dict[str, str],
+    on_compress: Callable[[], Awaitable[None]] | None,
+    on_audio_notice: Callable[[str], Awaitable[None]] | None, *, reference: Path | None = None,
+) -> Path:
+    """Check a separate, complete MP4 before replacing any original file."""
+    candidate = folder / "reserve.mp4"
+    dest = folder / "clip.mp4"
+    print("media backup=oginstagram stage=start", flush=True)
+    try:
+        async with asyncio.timeout(55):
+            await provider.fetch_mp4(link, candidate, MAX_INPUT_BYTES)
+        async with asyncio.timeout(90):
+            try:
+                duration = await _duration(candidate, env)
+            except MediaError:
+                raise provider.ProviderError("not_video") from None
+            if reference and abs(await _duration(reference, env) - duration) > 0.6:
+                raise provider.ProviderError("wrong_length")
+            state = await _audio_state(candidate, env, expected_duration=duration)
+            print(f"media backup=oginstagram audio={state}", flush=True)
+            if state not in {"signal", "he_aac"}:
+                raise provider.ProviderError("no_sound")
+        if candidate.stat().st_size > MAX_BYTES:
+            if on_compress:
+                await on_compress()
+            async with asyncio.timeout(ENCODE_TIMEOUT):
+                await _compress(candidate, env)
+        async with asyncio.timeout(90):
+            # Use the actual output after compression, and check phone playback in mono.
+            mono = await _audio_state(candidate, env, mono=True, expected_duration=duration)
+            if mono in {"duration_mismatch", "missing", "no_samples", "decode_failed"}:
+                raise provider.ProviderError("no_sound")
+            if mono != "signal" and not await _replace_audio(candidate, env):
+                raise provider.ProviderError("no_sound")
+        if not 0 < candidate.stat().st_size <= MAX_BYTES:
+            raise MediaError(ENCODE_FAILED)
+        candidate.replace(dest)
+    except (provider.ProviderError, TimeoutError, OSError) as error:
+        reason = error.args[0] if isinstance(error, provider.ProviderError) else (
+            "timeout" if isinstance(error, TimeoutError) else "storage")
+        print(f"media backup=oginstagram failure={reason}", flush=True)
+        raise MediaError(BACKUP_ERRORS.get(reason, "OGInstagram не вернул подходящий файл.")) from None
+    finally:
+        candidate.unlink(missing_ok=True)
+    print("media backup=oginstagram verified=ok", flush=True)
+    if on_audio_notice:
+        await on_audio_notice("Получил MP4 через OGInstagram. Звук проверен.")
+    return dest
+
+
+async def _primary(
+    link: str, folder: Path, env: dict[str, str], sound: bool,
+    on_compress: Callable[[], Awaitable[None]] | None,
+    on_audio_notice: Callable[[str], Awaitable[None]] | None,
+) -> Path:
     command = download_command(link, paired=True) if sound else download_command(link)
     try:
         async with asyncio.timeout(TIMEOUT):
@@ -144,8 +236,9 @@ async def download(
             release = "missing"
         # Log only fixed categories. yt-dlp output can contain private links.
         print(f"media site={service} failure={reason} exit={code} yt-dlp={release}", flush=True)
-        if sound and reason == "format":
-            raise MediaError("Instagram не предоставил серверу версию со звуком для этого ролика.")
+        if link.startswith(INSTAGRAM) and reason in {"format", "extractor", "network"}:
+            path.unlink(missing_ok=True)
+            raise _TryBackup(message)
         raise MediaError(message)
     if path.stat().st_size > MAX_INPUT_BYTES:
         raise MediaError(TOO_BIG)
@@ -247,11 +340,11 @@ async def _verify_pair(path: Path, env: dict[str, str]) -> str:
     state = await _audio_state(path, env, expected_duration=duration)
     print(f"media paired_audio={state}", flush=True)
     if state == "duration_mismatch":
-        raise _AudioError("Длительность звука не совпала с видео. Файл не отправлен.")
+        raise _TryBackup("Длительность звука не совпала с видео.")
     if state in {"silent", "very_quiet", "no_samples"}:
-        raise _AudioError("Плеер отдал аудиодорожку, но в ней тишина или очень слабый сигнал.")
+        raise _TryBackup("Плеер отдал аудиодорожку, но в ней тишина или очень слабый сигнал.")
     if state not in {"signal", "he_aac"}:
-        raise _AudioError(NO_SOUND)
+        raise _TryBackup(NO_SOUND)
     if state == "he_aac" or await _audio_state(path, env, mono=True) != "signal":
         if not await _replace_audio(path, env):
             raise _AudioError(SOUND_FAILED)
@@ -289,19 +382,28 @@ async def _prepare_audio(link: str, path: Path, env: dict[str, str], sound: bool
         # Never silently fall back to the same unverified file for /sound.
         track = path.with_name("track.m4a")
         try:
-            code, _ = await _fetch(download_command(link, track=True), path.parent, env)
+            code, details = await _fetch(download_command(link, track=True), path.parent, env)
             if not code and track.is_file() and 0 < track.stat().st_size <= MAX_INPUT_BYTES:
                 candidate = await _audio_state(track, env)
                 print(f"media alternate_audio={candidate}", flush=True)
                 if candidate in {"he_aac", "signal"}:
                     if await _replace_audio(path, env, track=track):
                         return "Использовал отдельную дорожку из этой публикации." if sound else None
-                    if sound:
-                        raise _AudioError(SOUND_FAILED)
+                    if sound or not has_signal:
+                        raise _TryBackup(SOUND_FAILED)
+                elif not has_signal:
+                    raise _TryBackup(NO_SOUND)
             else:
-                print("media alternate_audio=unavailable", flush=True)
+                # Distinguish a missing format from a failed page or CDN request.
+                # Never expose raw diagnostics, which may contain signed URLs.
+                reason, detail = _explain(details.lower(), code, "Instagram")
+                print(f"media alternate_audio=unavailable reason={reason} exit={code}", flush=True)
+                if not has_signal and reason in {"format", "network", "extractor", "unknown"}:
+                    raise _TryBackup(PAIR_UNAVAILABLE if reason == "format" else NO_SOUND)
                 if sound and not has_signal:
-                    raise _AudioError(PAIR_UNAVAILABLE)
+                    if reason in {"unknown", "too_large", "processing"}:
+                        raise _AudioError("Не удалось получить аудиодорожку. Готовый MP4 пришёл без звука.")
+                    raise _AudioError("Не удалось получить аудиодорожку. " + detail)
         finally:
             track.unlink(missing_ok=True)
         if not has_signal:
@@ -428,6 +530,10 @@ async def _run(command: list[str], folder: Path, env: dict[str, str]) -> tuple[i
 
 def _explain(data: bytes, code: int, site: str) -> tuple[str, str]:
     """Map known yt-dlp failures to user-safe explanations."""
+    if any(marker in data for marker in (b"copyright", b"private video", b"video is private",
+                                        b"private account", b"not available in your country",
+                                        b"age-restricted", b"geo-restricted", b"drm protected")):
+        return "restricted", f"{site} ограничил доступ к публикации."
     if b"max-filesize" in data or b"larger than" in data:
         return "too_large", TOO_BIG
     if code < 0:

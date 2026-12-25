@@ -25,16 +25,32 @@ HELP = (
     "В приложении выбери «Поделиться» → «Копировать ссылку». "
     "Отправляй по одной ссылке за раз. Принимаю ролики до 200 МБ. "
     "Если видео больше 49 МБ, сожму его и пришлю одним файлом.\n\n"
-    "Если ролик из Instagram пришёл без звука, отправь /sound и ссылку "
-    "одним сообщением. Проверю потоки плеера и пришлю MP4 со звуком файлом.\n\n"
+    "Для Instagram команда /sound со ссылкой проверяет звук и отправляет MP4 файлом. "
+    "Если звук или формат недоступны, при обычной загрузке и с /sound я могу автоматически "
+    "обратиться к OGInstagram. Передаю только путь к публичной публикации "
+    "без параметров ссылки и данных Telegram. Чтобы сразу попробовать OGInstagram, "
+    "отправь /backup и ссылку.\n\n"
     "Если у тебя есть своя аудиодорожка той же длины, ответь ею на MP4 в этом чате. "
     "Подойдут MP3, M4A, WAV, OGG и голосовые сообщения. Каждый файл до 20 МБ.\n\n"
+    "Есть готовый MP4 со звуком? Ответь на него командой /pin и прямой ссылкой Instagram. "
+    "Закреплю список в этом чате. По той же ссылке верну твою копию. "
+    "Чтобы убрать запись, отправь /forget и ссылку.\n\n"
     "Скачивай только видео, на использование которых у тебя есть разрешение."
 )
 SOUND_USAGE = "Отправь /sound и ссылку на публичное видео из Instagram одним сообщением."
+BACKUP_USAGE = (
+    "Отправь /backup и ссылку на публичное видео Instagram одним сообщением. "
+    "OGInstagram получит только путь к публикации. Используй видео, на которые у тебя есть права."
+)
 SOUND_CAPTION = "В файле есть аудиосигнал. Если в Telegram тихо, открой MP4 в другом плеере."
 REPLY_USAGE = "Нажми «Ответить» на MP4 в этом чате и отправь свою аудиодорожку той же длины."
 SIZE_ERROR = "Для замены звука через Telegram видео и аудио должны быть до 20 МБ каждое."
+PIN_USAGE = (
+    "Чтобы запомнить готовый файл со звуком, нажми «Ответить» на MP4 и отправь "
+    "/pin и прямую ссылку на ролик Instagram одним сообщением. "
+    "Закреплю список в этом чате. Оставь исходный MP4 в переписке."
+)
+INDEX_HEADER = "Мои ролики Instagram · /forget убирает запись по ссылке"
 # Limit peak memory on small servers running the media downloader.
 MAX_ACTIVE = 1
 
@@ -52,15 +68,96 @@ def _audio_upload(message):
     return None
 
 
+def _mp4(message):
+    video = message.video or message.animation or message.document
+    if video and (video.mime_type == "video/mp4"
+                  or Path(video.file_name or "").suffix.lower() == ".mp4"
+                  or (message.video and not video.mime_type)):
+        return video
+    return None
+
+
+async def _read_index(bot, chat_id):
+    """Only use an index written by this bot in the current private chat."""
+    pinned = (await bot.get_chat(chat_id)).pinned_message
+    if (not pinned or pinned.chat_id != chat_id or not pinned.from_user
+            or pinned.from_user.id != bot.id or pinned.forward_origin):
+        return None, {}
+    lines = (pinned.text or "").splitlines()
+    if not lines or lines[0] != INDEX_HEADER:
+        return None, {}
+    entries = {}
+    for line in lines[1:]:
+        match = re.fullmatch(r"([\w-]{1,64}) ([1-9]\d{0,9})", line, re.ASCII)
+        if not match:
+            return None, {}
+        entries[match[1]] = int(match[2])
+    return pinned.message_id, entries
+
+
+async def _library(message, bot, code, action):
+    """Look up or explicitly bind a user's own MP4. Never store it in a shared cache."""
+    chat_id = message.chat_id
+    source = message if _mp4(message) else message.reply_to_message
+    if action == "pin" and (
+        not source or source.chat_id != chat_id or not source.from_user
+        or source.from_user.id not in {message.from_user.id, bot.id}
+        or source.has_protected_content or not _mp4(source)
+    ):
+        await message.reply_text(PIN_USAGE)
+        return True
+    try:
+        pinned_id, entries = await _read_index(bot, chat_id)
+    except TelegramError:
+        if action:
+            await message.reply_text("Не удалось открыть закреплённый список. Повтори команду позже.")
+        return bool(action)
+    if not action:
+        if code not in entries:
+            return False
+        try:
+            await bot.copy_message(chat_id=chat_id, from_chat_id=chat_id, message_id=entries[code])
+        except BadRequest:
+            # The original may have been deleted. Continue with a regular download.
+            return False
+        except TelegramError:
+            await message.reply_text("Не удалось отправить сохранённую копию. Попробуй позже.")
+        return True
+    if action == "pin":
+        if entries.get(code) == source.message_id:
+            await message.reply_text("Эта копия уже сохранена.")
+            return True
+        entries[code] = source.message_id
+    elif entries.pop(code, None) is None:
+        await message.reply_text("В последнем закреплённом списке такой ссылки нет.")
+        return True
+    body = "\n".join([INDEX_HEADER, *(f"{k} {v}" for k, v in entries.items())])
+    if len(body) > 4000:
+        await message.reply_text("Список полон. Освободи место с помощью /forget и ссылки.")
+        return True
+    try:
+        if pinned_id:
+            await bot.edit_message_text(text=body, chat_id=chat_id, message_id=pinned_id)
+        else:
+            index = await message.reply_text(body)
+            await bot.pin_chat_message(chat_id, index.message_id, disable_notification=True)
+    except TelegramError:
+        await message.reply_text("Не удалось обновить закреплённый список. Проверь закрепления в этом чате.")
+        return True
+    await message.reply_text(
+        "Сохранено. Пришли ссылку ещё раз, и я верну эту копию. Оставь видео и список в чате."
+        if action == "pin" else "Убрал запись. Сам файл остался в чате."
+    )
+    return True
+
+
 async def _attach_reply(message, bot, audio, folder: Path) -> Path:
     reply = message.reply_to_message
     if (not reply or reply.chat_id != message.chat_id or not reply.from_user
             or reply.from_user.id not in {message.from_user.id, bot.id}):
         raise MediaError(REPLY_USAGE)
-    video = reply.video or reply.animation or reply.document
-    if not video or not (video.mime_type == "video/mp4"
-                         or Path(video.file_name or "").suffix.lower() == ".mp4"
-                         or (reply.video and not video.mime_type)):
+    video = _mp4(reply)
+    if not video:
         raise MediaError(REPLY_USAGE)
 
     limit = FileSizeLimit.FILESIZE_DOWNLOAD
@@ -106,20 +203,35 @@ async def _send_media(message, path: Path, sound: bool, caption: str | None, mar
 
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
+    if not message or message.pinned_message or not message.from_user or message.from_user.is_bot:
+        return
     user = update.effective_user.id
     allowed = context.bot_data["allowed"]
     if allowed and user not in allowed:
         await message.reply_text("Доступ ограничен владельцем бота. Узнать свой ID — /id.")
         return
     text = message.text or message.caption or ""
-    command = re.match(r"^/sound(?:@(\w+))?(?:\s|$)", text, re.IGNORECASE)
-    if command and command[1] and command[1].lower() != context.bot.username.lower():
+    command = re.match(r"^/(sound|backup|pin|forget)(?:@(\w+))?(?:\s|$)", text, re.IGNORECASE)
+    if command and command[2] and command[2].lower() != context.bot.username.lower():
         return
-    sound = command is not None
+    verb = command[1].lower() if command and not message.forward_origin else None
+    sound = verb == "sound"
+    backup = verb == "backup"
+    action = verb if verb in {"pin", "forget"} else None
+    if _mp4(message) and action != "pin":
+        # A forwarded caption is not an instruction to download the linked post again.
+        await message.reply_text(PIN_USAGE)
+        return
+    if command and message.forward_origin:
+        return
     link = extract_link(text)
     instagram = link is not None and link.startswith(INSTAGRAM)
-    if sound and not instagram:
-        await message.reply_text(SOUND_USAGE)
+    code = link.rstrip("/").rsplit("/", 1)[1] if instagram and "/share/" not in link else None
+    if action and not code:
+        await message.reply_text(PIN_USAGE if action == "pin" else "Отправь /forget и прямую ссылку Instagram.")
+        return
+    if (sound or backup) and not instagram:
+        await message.reply_text(BACKUP_USAGE if backup else SOUND_USAGE)
         return
     audio = _audio_upload(message) if not link else None
     if audio and not message.reply_to_message:
@@ -151,7 +263,11 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     active.add(user)
     try:
+        if code and not backup and await _library(message, context.bot, code, action):
+            return
         status_text = "Проверяю потоки плеера Instagram…" if sound else "Скачиваю видео…"
+        if backup:
+            status_text = "Проверяю видео через OGInstagram…"
         status = await message.reply_text("Добавляю твою аудиодорожку…" if audio else status_text)
         mark("status")
 
@@ -175,6 +291,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     options = {}
                     if sound:
                         options["sound"] = True
+                    if backup:
+                        options["backup"] = True
                     if instagram:
                         options["on_audio_notice"] = on_audio_notice
                     path = await download(link, Path(temp), on_compress=on_compress, **options)
