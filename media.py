@@ -26,10 +26,20 @@ UNAVAILABLE = (
 )
 TOO_BIG = "Исходный ролик больше 200 МБ. Пришли ссылку на видео поменьше."
 ENCODE_FAILED = "Не удалось сжать видео целиком для Telegram. Попробуй другой ролик."
+NO_SOUND = (
+    "В доступных мне дорожках этого ролика не удалось подтвердить звук. "
+    "Обычная ссылка без /sound вернёт видео, даже если оно немое."
+)
+SOUND_FAILED = "Не удалось подготовить и проверить MP4 со звуком. Попробуй /sound со ссылкой позже."
+INSTAGRAM = "https://www.instagram.com/"
 
 
 class MediaError(Exception):
     """Only messages safe to show to the user."""
+
+
+class _AudioError(MediaError):
+    """An expected failure of a strict /sound request."""
 
 
 async def resolve_share(link: str) -> str:
@@ -59,7 +69,15 @@ async def resolve_share(link: str) -> str:
     raise MediaError("Открой ролик в браузере и пришли прямую ссылку из адресной строки.")
 
 
-def download_command(link: str) -> list[str]:
+def download_command(link: str, *, track: bool = False) -> list[str]:
+    # Use only representations of the same first video of the same post.
+    # Reuse the H.264 video instead of downloading a second, often VP9, copy.
+    selector = "ba[ext=m4a]" if track else (
+        f"b[ext=mp4][filesize<={MAX_BYTES}]/"
+        f"b[ext=mp4][filesize_approx<={MAX_BYTES}][filesize<=?{MAX_BYTES}]/"
+        f"b[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]/"
+        f"bv[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]+ba[ext=m4a]/bv*[ext=mp4]"
+    )
     return [
         sys.executable, "-m", "yt_dlp",
         "--ignore-config", "--no-cache-dir", "--no-plugin-dirs",
@@ -68,23 +86,30 @@ def download_command(link: str) -> list[str]:
         "--socket-timeout", "12", "--retries", "1", "--fragment-retries", "1",
         "--max-filesize", str(MAX_INPUT_BYTES),
         "--ffmpeg-location", get_ffmpeg_exe(),
-        # Prefer a ready-to-send MP4 before spending CPU on re-encoding.
-        "-f", (
-            f"b[ext=mp4][filesize<={MAX_BYTES}]/"
-            f"b[ext=mp4][filesize_approx<={MAX_BYTES}][filesize<=?{MAX_BYTES}]/"
-            f"b[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]/"
-            f"bv[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]+ba[ext=m4a]/bv*[ext=mp4]"
-        ),
+        "-f", selector,
         "-S", "vcodec:h264,acodec:aac,res:1080",
         "--merge-output-format", "mp4",
         "--no-progress", "--no-warnings", "--no-color",
-        "-o", "clip.%(ext)s", "--", link,
+        "-o", "track.%(ext)s" if track else "clip.%(ext)s", "--", link,
     ]
+
+
+async def _fetch(command: list[str], folder: Path, env: dict[str, str]) -> tuple[int, bytes]:
+    code, output = await _run(command, folder, env)
+    if code and b"certificate_verify_failed" in output.lower():
+        # Try the OS trust store. Keep certificate and hostname checks enabled.
+        print("media retry=system_ca", flush=True)
+        command[3:3] = ["--compat-options", "no-certifi"]
+        return await _run(command, folder, env)
+    return code, output
 
 
 async def download(
     link: str, folder: Path, *, on_compress: Callable[[], Awaitable[None]] | None = None,
+    sound: bool = False, on_audio_notice: Callable[[str], Awaitable[None]] | None = None,
 ) -> Path:
+    if sound and not link.startswith(INSTAGRAM):
+        raise MediaError("Команда /sound работает со ссылками на видео из Instagram.")
     if link.startswith(SHARE):
         try:
             link = await resolve_share(link)
@@ -97,13 +122,7 @@ async def download(
     command = download_command(link)
     try:
         async with asyncio.timeout(TIMEOUT):
-            code, output = await _run(command, folder, env)
-            if code and b"certificate_verify_failed" in output.lower():
-                # Try the OS trust store if the bundled CA list did not work.
-                # Keep certificate and hostname verification enabled.
-                print("media retry=system_ca", flush=True)
-                command[3:3] = ["--compat-options", "no-certifi"]
-                code, output = await _run(command, folder, env)
+            code, output = await _fetch(command, folder, env)
     except TimeoutError:
         print("media failure=timeout", flush=True)
         raise
@@ -129,14 +148,20 @@ async def download(
                 await _compress(path, env)
         except TimeoutError:
             raise MediaError("Сервер не успел сжать видео за 10 минут. Попробуй ролик покороче.") from None
-    elif "instagram.com/" in link:
-        # The compression path already uses the native AAC-LC encoder.
-        # Maintain the original video stream for ready-to-send Instagram MP4s.
+    if link.startswith(INSTAGRAM):
+        # Check the actual file to be sent, including after compression.
         try:
             async with asyncio.timeout(90):
-                await _compatible_audio(path, env)
+                notice = await _prepare_audio(link, path, env, sound)
+        except _AudioError:
+            raise
         except (TimeoutError, OSError, MediaError):
             print("media audio=check_failed original_kept", flush=True)
+            if sound:
+                raise MediaError(SOUND_FAILED) from None
+            notice = "Не удалось проверить звук в этом файле. Можно повторить с /sound и ссылкой."
+        if notice and on_audio_notice:
+            await on_audio_notice(notice)
     return path
 
 
@@ -148,10 +173,12 @@ def _ffmpeg_input(path: Path) -> list[str]:
     ]
 
 
-async def _duration(path: Path, env: dict[str, str]) -> float:
+async def _duration(path: Path, env: dict[str, str], *, audio_only: bool = False) -> float:
     # imageio-ffmpeg bundles ffmpeg, but not ffprobe. Read only the container header.
     code, output = await _run(
-        _ffmpeg_input(path) + ["-map", "0:V:0", "-frames:v", "0", "-c", "copy", "-f", "null", "-"],
+        _ffmpeg_input(path) + [
+            "-map", "0:a:0" if audio_only else "0:V:0", "-frames", "0", "-c", "copy", "-f", "null", "-",
+        ],
         path.parent, env,
     )
     match = re.search(rb"^\s*Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", output, re.M)
@@ -163,10 +190,11 @@ async def _duration(path: Path, env: dict[str, str]) -> float:
     return seconds
 
 
-async def _audio_state(path: Path, env: dict[str, str]) -> str:
+async def _audio_state(path: Path, env: dict[str, str], *, mono: bool = False) -> str:
+    filters = "aformat=channel_layouts=mono,volumedetect" if mono else "volumedetect"
     code, output = await _run(
         _ffmpeg_input(path) + [
-            "-map", "0:a:0", "-vn", "-af", "volumedetect", "-f", "null", "-",
+            "-map", "0:a:0", "-vn", "-af", filters, "-f", "null", "-",
         ],
         path.parent, env,
     )
@@ -175,22 +203,76 @@ async def _audio_state(path: Path, env: dict[str, str]) -> str:
     peak = re.search(rb"max_volume:\s*(-?\d+(?:\.\d+)?) dB", output)
     if not peak or float(peak[1]) <= -90:
         return "silent" if peak else "no_samples"
+    print(f"media peak_db={float(peak[1]):.1f} mono={int(mono)}", flush=True)
+    if float(peak[1]) < -60:
+        return "very_quiet"
     if b"Audio: aac (HE-AAC" in output:
         return "he_aac"
     return "signal"
 
 
-async def _compatible_audio(path: Path, env: dict[str, str]) -> None:
-    """Transcode HE-AAC to AAC-LC without changing frames or orientation."""
+async def _prepare_audio(link: str, path: Path, env: dict[str, str], sound: bool) -> str | None:
+    """Choose a verified track and tell the user which one worked in /sound mode."""
     state = await _audio_state(path, env)
     print(f"media source_audio={state}", flush=True)
-    if state != "he_aac":
-        return
+    has_signal = state in {"he_aac", "signal"}
+    if sound or not has_signal:
+        # Never silently fall back to the same unverified file for /sound.
+        track = path.with_name("track.m4a")
+        try:
+            code, _ = await _fetch(download_command(link, track=True), path.parent, env)
+            if not code and track.is_file() and 0 < track.stat().st_size <= MAX_INPUT_BYTES:
+                candidate = await _audio_state(track, env)
+                print(f"media alternate_audio={candidate}", flush=True)
+                if candidate in {"he_aac", "signal"}:
+                    if await _replace_audio(path, env, track=track):
+                        return "Использовал отдельную дорожку из этой публикации." if sound else None
+                    if sound:
+                        raise _AudioError(SOUND_FAILED)
+            else:
+                print("media alternate_audio=unavailable", flush=True)
+        finally:
+            track.unlink(missing_ok=True)
+        if not has_signal:
+            if sound:
+                raise _AudioError(NO_SOUND)
+            return "Не удалось подтвердить звук в доступных версиях ролика. Отправляю видео как есть."
+
+    if sound or state == "he_aac":
+        # If the post offers only the embedded track, the document route still
+        # permits independent playback of a verified AAC-LC copy.
+        if not await _replace_audio(path, env):
+            if sound:
+                raise _AudioError(SOUND_FAILED)
+            return "Не удалось преобразовать звук. Отправляю исходный файл."
+        if sound:
+            return "Отдельная дорожка не подошла. Преобразовал встроенную дорожку MP4."
+    return None
+
+
+async def _replace_audio(path: Path, env: dict[str, str], *, track: Path | None = None) -> bool:
+    """Keep original video frames. Replace only after checking the candidate MP4."""
+    duration = await _duration(path, env)
+    inputs = _ffmpeg_input(path)
+    audio_map = "0:a:0"
+    if track:
+        if abs(await _duration(track, env, audio_only=True) - duration) > 0.5:
+            print("media audio=duration_mismatch", flush=True)
+            return False
+        inputs.extend(["-threads", "1", "-protocol_whitelist", "file", "-i", track.name])
+        audio_map = "1:a:0"
+    # Opposite-polarity stereo can disappear on a phone's mono speaker.
+    # Preserve stereo unless we measured signal but it vanishes in mono.
+    mono = await _audio_state(track or path, env, mono=True)
+    filters = []
+    if mono in {"silent", "very_quiet"}:
+        print("media audio=mono_cancellation using_left_channel", flush=True)
+        filters = ["-af", "pan=mono|c0=c0"]
     dest = path.with_name("audio-compatible.mp4")
     try:
         code, _ = await _run(
-            _ffmpeg_input(path) + [
-                "-loglevel", "error", "-xerror", "-map", "0:V:0", "-map", "0:a:0",
+            inputs + [
+                "-loglevel", "error", "-xerror", "-map", "0:V:0", "-map", audio_map, *filters,
                 "-c:v", "copy", "-c:a", "aac", "-profile:a", "aac_low",
                 "-ar", "48000", "-ac", "2", "-b:a", "128k",
                 "-movflags", "+faststart", dest.name,
@@ -199,13 +281,15 @@ async def _compatible_audio(path: Path, env: dict[str, str]) -> None:
         )
         if code or not dest.is_file() or not 0 < dest.stat().st_size <= MAX_BYTES:
             print("media audio=conversion_skipped original_kept", flush=True)
-            return
-        if (await _audio_state(dest, env) != "signal" or
-                abs(await _duration(dest, env) - await _duration(path, env)) > 0.5):
+            return False
+        if (await _audio_state(dest, env, mono=True) != "signal" or
+                abs(await _duration(dest, env) - duration) > 0.5):
             print("media audio=verification_failed original_kept", flush=True)
-            return
+            return False
         dest.replace(path)
-        print("media audio=aac_lc_ok video=copy", flush=True)
+        origin = "alternate" if track else "embedded"
+        print(f"media audio=aac_lc_ok video=copy source={origin}", flush=True)
+        return True
     finally:
         dest.unlink(missing_ok=True)
 

@@ -16,7 +16,7 @@ from telegram.error import BadRequest, InvalidToken, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from links import extract_link
-from media import MediaError, download
+from media import INSTAGRAM, MediaError, download
 
 HELP = (
     "Пришли ссылку на публичное видео из TikTok или Instagram. "
@@ -24,14 +24,42 @@ HELP = (
     "В приложении выбери «Поделиться» → «Копировать ссылку». "
     "Отправляй по одной ссылке за раз. Принимаю ролики до 200 МБ. "
     "Если видео больше 49 МБ, сожму его и пришлю одним файлом.\n\n"
+    "Если ролик из Instagram пришёл без звука, отправь /sound и ссылку "
+    "одним сообщением. Попробую другую аудиодорожку и пришлю MP4 файлом.\n\n"
     "Скачивай только видео, на использование которых у тебя есть разрешение."
 )
+SOUND_USAGE = "Отправь /sound и ссылку на публичное видео из Instagram одним сообщением."
+SOUND_CAPTION = "В файле есть аудиосигнал. Если в Telegram тихо, открой MP4 в другом плеере."
 # Limit peak memory on small servers running the media downloader.
 MAX_ACTIVE = 1
 
 
 async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Твой Telegram ID — {update.effective_user.id}")
+
+
+async def _send_media(message, path: Path, sound: bool, caption: str | None, mark):
+    with path.open("rb") as video:
+        if not sound:
+            try:
+                await message.reply_video(
+                    InputFile(video, filename="video.mp4", read_file_handle=False),
+                    caption=caption, supports_streaming=True, write_timeout=120, read_timeout=60,
+                )
+                mark("send_video")
+                return
+            except BadRequest:
+                # Telegram may accept an unusual MP4 codec only as a file.
+                mark("rejected_video")
+                video.seek(0)
+        filename = "video-sound.mp4" if sound else "video.mp4"
+        await message.reply_document(
+            InputFile(video, filename=filename, read_file_handle=False),
+            caption=caption,
+            disable_content_type_detection=True if sound else None,
+            write_timeout=120, read_timeout=60,
+        )
+        mark("send_document")
 
 
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -41,7 +69,16 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if allowed and user not in allowed:
         await message.reply_text("Доступ ограничен владельцем бота. Узнать свой ID — /id.")
         return
-    link = extract_link(message.text or message.caption or "")
+    text = message.text or message.caption or ""
+    command = re.match(r"^/sound(?:@(\w+))?(?:\s|$)", text, re.IGNORECASE)
+    if command and command[1] and command[1].lower() != context.bot.username.lower():
+        return
+    sound = command is not None
+    link = extract_link(text)
+    instagram = link is not None and link.startswith(INSTAGRAM)
+    if sound and not instagram:
+        await message.reply_text(SOUND_USAGE)
+        return
     if not link:
         await message.reply_text(HELP)
         return
@@ -68,7 +105,9 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     active.add(user)
     try:
-        status = await message.reply_text("Скачиваю видео…")
+        status = await message.reply_text(
+            "Проверяю другую аудиодорожку ролика…" if sound else "Скачиваю видео…"
+        )
         mark("status")
 
         async def on_compress():
@@ -76,31 +115,27 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             with suppress(TelegramError):
                 await status.edit_text("Сжимаю видео для Telegram… Это может занять несколько минут.")
 
+        caption = SOUND_CAPTION if sound else None
+
+        async def on_audio_notice(notice: str):
+            nonlocal caption
+            caption = f"{notice} {SOUND_CAPTION}" if sound else notice
+
         try:
             with TemporaryDirectory(prefix="video-bot-") as temp:
-                path = await download(link, Path(temp), on_compress=on_compress)
+                options = {}
+                if sound:
+                    options["sound"] = True
+                if instagram:
+                    options["on_audio_notice"] = on_audio_notice
+                path = await download(link, Path(temp), on_compress=on_compress, **options)
                 if "download" in timings:
                     mark("compression")
                     with suppress(TelegramError):
                         await status.edit_text("Видео сжато. Отправляю в Telegram…")
                 else:
                     mark("download")
-                with path.open("rb") as video:
-                    try:
-                        await message.reply_video(
-                            InputFile(video, filename="video.mp4", read_file_handle=False),
-                            supports_streaming=True, write_timeout=120, read_timeout=60,
-                        )
-                        mark("send_video")
-                    except BadRequest:
-                        mark("rejected_video")
-                        # Telegram may accept an unusual MP4 codec only as a file.
-                        video.seek(0)
-                        await message.reply_document(
-                            InputFile(video, filename="video.mp4", read_file_handle=False),
-                            write_timeout=120, read_timeout=60,
-                        )
-                        mark("send_document")
+                await _send_media(message, path, sound, caption, mark)
                 # Only report successful deliveries, without URLs or user data.
                 durations = " ".join(f"{key}={value:.1f}s" for key, value in timings.items())
                 print(f"video_timing {durations} size_mb={path.stat().st_size/1_000_000:.1f}", flush=True)
