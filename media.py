@@ -129,6 +129,14 @@ async def download(
                 await _compress(path, env)
         except TimeoutError:
             raise MediaError("Сервер не успел сжать видео за 10 минут. Попробуй ролик покороче.") from None
+    elif "instagram.com/" in link:
+        # The compression path already uses the native AAC-LC encoder.
+        # Maintain the original video stream for ready-to-send Instagram MP4s.
+        try:
+            async with asyncio.timeout(90):
+                await _compatible_audio(path, env)
+        except (TimeoutError, OSError, MediaError):
+            print("media audio=check_failed original_kept", flush=True)
     return path
 
 
@@ -153,6 +161,53 @@ async def _duration(path: Path, env: dict[str, str]) -> float:
     if seconds <= 0:
         raise MediaError(ENCODE_FAILED)
     return seconds
+
+
+async def _audio_state(path: Path, env: dict[str, str]) -> str:
+    code, output = await _run(
+        _ffmpeg_input(path) + [
+            "-map", "0:a:0", "-vn", "-af", "volumedetect", "-f", "null", "-",
+        ],
+        path.parent, env,
+    )
+    if code:
+        return "missing" if b"matches no streams" in output else "decode_failed"
+    peak = re.search(rb"max_volume:\s*(-?\d+(?:\.\d+)?) dB", output)
+    if not peak or float(peak[1]) <= -90:
+        return "silent" if peak else "no_samples"
+    if b"Audio: aac (HE-AAC" in output:
+        return "he_aac"
+    return "signal"
+
+
+async def _compatible_audio(path: Path, env: dict[str, str]) -> None:
+    """Transcode HE-AAC to AAC-LC without changing frames or orientation."""
+    state = await _audio_state(path, env)
+    print(f"media source_audio={state}", flush=True)
+    if state != "he_aac":
+        return
+    dest = path.with_name("audio-compatible.mp4")
+    try:
+        code, _ = await _run(
+            _ffmpeg_input(path) + [
+                "-loglevel", "error", "-xerror", "-map", "0:V:0", "-map", "0:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-profile:a", "aac_low",
+                "-ar", "48000", "-ac", "2", "-b:a", "128k",
+                "-movflags", "+faststart", dest.name,
+            ],
+            path.parent, env,
+        )
+        if code or not dest.is_file() or not 0 < dest.stat().st_size <= MAX_BYTES:
+            print("media audio=conversion_skipped original_kept", flush=True)
+            return
+        if (await _audio_state(dest, env) != "signal" or
+                abs(await _duration(dest, env) - await _duration(path, env)) > 0.5):
+            print("media audio=verification_failed original_kept", flush=True)
+            return
+        dest.replace(path)
+        print("media audio=aac_lc_ok video=copy", flush=True)
+    finally:
+        dest.unlink(missing_ok=True)
 
 
 async def _compress(path: Path, env: dict[str, str]) -> None:
