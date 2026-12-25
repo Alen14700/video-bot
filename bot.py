@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -21,7 +22,8 @@ HELP = (
     "Пришли ссылку на публичное видео из TikTok или Instagram. "
     "Я отправлю ролик прямо сюда.\n\n"
     "В приложении выбери «Поделиться» → «Копировать ссылку». "
-    "Отправляй по одной ссылке за раз. Лимит — 49 МБ.\n\n"
+    "Отправляй по одной ссылке за раз. Принимаю ролики до 200 МБ. "
+    "Если видео больше 49 МБ, сожму его и пришлю одним файлом.\n\n"
     "Скачивай только видео, на использование которых у тебя есть разрешение."
 )
 # Limit peak memory on small servers running the media downloader.
@@ -53,25 +55,55 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("Сейчас я занят. Пришли ссылку ещё раз чуть позже.")
         return
 
+    # Telegram timestamps are in whole seconds. Use the monotonic clock for
+    # local intervals so an OS clock adjustment cannot change the result.
+    timings = {"before_handler": max(0.0, time.time() - message.date.timestamp())}
+    stage_start = time.monotonic()
+
+    def mark(stage):
+        nonlocal stage_start
+        now = time.monotonic()
+        timings[stage] = now - stage_start
+        stage_start = now
+
     active.add(user)
     try:
         status = await message.reply_text("Скачиваю видео…")
+        mark("status")
+
+        async def on_compress():
+            mark("download")
+            with suppress(TelegramError):
+                await status.edit_text("Сжимаю видео для Telegram… Это может занять несколько минут.")
+
         try:
             with TemporaryDirectory(prefix="video-bot-") as temp:
-                path = await download(link, Path(temp))
+                path = await download(link, Path(temp), on_compress=on_compress)
+                if "download" in timings:
+                    mark("compression")
+                    with suppress(TelegramError):
+                        await status.edit_text("Видео сжато. Отправляю в Telegram…")
+                else:
+                    mark("download")
                 with path.open("rb") as video:
                     try:
                         await message.reply_video(
                             InputFile(video, filename="video.mp4", read_file_handle=False),
                             supports_streaming=True, write_timeout=120, read_timeout=60,
                         )
+                        mark("send_video")
                     except BadRequest:
+                        mark("rejected_video")
                         # Telegram may accept an unusual MP4 codec only as a file.
                         video.seek(0)
                         await message.reply_document(
                             InputFile(video, filename="video.mp4", read_file_handle=False),
                             write_timeout=120, read_timeout=60,
                         )
+                        mark("send_document")
+                # Only report successful deliveries, without URLs or user data.
+                durations = " ".join(f"{key}={value:.1f}s" for key, value in timings.items())
+                print(f"video_timing {durations} size_mb={path.stat().st_size/1_000_000:.1f}", flush=True)
         except MediaError as error:
             await status.edit_text(str(error))
         except TimeoutError:

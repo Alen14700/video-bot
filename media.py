@@ -1,9 +1,11 @@
 """Fetch one public video in a separate process with bounded runtime."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from importlib.metadata import PackageNotFoundError, version
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 from urllib.parse import urljoin, urlsplit
@@ -14,13 +16,16 @@ from imageio_ffmpeg import get_ffmpeg_exe
 from links import extract_link
 
 MAX_BYTES = 49_000_000
-TIMEOUT = 120
+MAX_INPUT_BYTES = 200_000_000
+TIMEOUT = 240
+ENCODE_TIMEOUT = 600
 SHARE = "https://www.instagram.com/share/"
 UNAVAILABLE = (
     "Не удалось получить видео. Проверь, что ссылка открывается без входа "
     "и ведёт на видео. Иногда сайт временно ограничивает скачивание."
 )
-TOO_BIG = "Видео больше 49 МБ. Попробуй отправить ссылку на ролик поменьше."
+TOO_BIG = "Исходный ролик больше 200 МБ. Пришли ссылку на видео поменьше."
+ENCODE_FAILED = "Не удалось сжать видео целиком для Telegram. Попробуй другой ролик."
 
 
 class MediaError(Exception):
@@ -61,9 +66,15 @@ def download_command(link: str) -> list[str]:
         "--use-extractors", r"tiktok,vm\.tiktok,instagram",
         "--no-playlist", "--playlist-items", "1",
         "--socket-timeout", "12", "--retries", "1", "--fragment-retries", "1",
-        "--max-filesize", str(MAX_BYTES),
+        "--max-filesize", str(MAX_INPUT_BYTES),
         "--ffmpeg-location", get_ffmpeg_exe(),
-        "-f", f"b[ext=mp4][filesize<=?{MAX_BYTES}]/bv[ext=mp4]+ba[ext=m4a]/bv*[ext=mp4]",
+        # Prefer a ready-to-send MP4 before spending CPU on re-encoding.
+        "-f", (
+            f"b[ext=mp4][filesize<={MAX_BYTES}]/"
+            f"b[ext=mp4][filesize_approx<={MAX_BYTES}][filesize<=?{MAX_BYTES}]/"
+            f"b[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]/"
+            f"bv[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]+ba[ext=m4a]/bv*[ext=mp4]"
+        ),
         "-S", "vcodec:h264,acodec:aac,res:1080",
         "--merge-output-format", "mp4",
         "--no-progress", "--no-warnings", "--no-color",
@@ -71,7 +82,9 @@ def download_command(link: str) -> list[str]:
     ]
 
 
-async def download(link: str, folder: Path) -> Path:
+async def download(
+    link: str, folder: Path, *, on_compress: Callable[[], Awaitable[None]] | None = None,
+) -> Path:
     if link.startswith(SHARE):
         try:
             link = await resolve_share(link)
@@ -106,9 +119,77 @@ async def download(link: str, folder: Path) -> Path:
         # Log only fixed categories. yt-dlp output can contain private links.
         print(f"media site={service} failure={reason} exit={code} yt-dlp={release}", flush=True)
         raise MediaError(message)
-    if path.stat().st_size > MAX_BYTES:
+    if path.stat().st_size > MAX_INPUT_BYTES:
         raise MediaError(TOO_BIG)
+    if path.stat().st_size > MAX_BYTES:
+        if on_compress:
+            await on_compress()
+        try:
+            async with asyncio.timeout(ENCODE_TIMEOUT):
+                await _compress(path, env)
+        except TimeoutError:
+            raise MediaError("Сервер не успел сжать видео за 10 минут. Попробуй ролик покороче.") from None
     return path
+
+
+def _ffmpeg_input(path: Path) -> list[str]:
+    return [
+        get_ffmpeg_exe(), "-hide_banner", "-nostdin", "-nostats", "-y",
+        "-threads", "1", "-filter_threads", "1", "-protocol_whitelist", "file",
+        "-i", path.name,
+    ]
+
+
+async def _duration(path: Path, env: dict[str, str]) -> float:
+    # imageio-ffmpeg bundles ffmpeg, but not ffprobe. Read only the container header.
+    code, output = await _run(
+        _ffmpeg_input(path) + ["-map", "0:V:0", "-frames:v", "0", "-c", "copy", "-f", "null", "-"],
+        path.parent, env,
+    )
+    match = re.search(rb"^\s*Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", output, re.M)
+    if code or not match:
+        raise MediaError(ENCODE_FAILED)
+    seconds = int(match[1]) * 3600 + int(match[2]) * 60 + float(match[3])
+    if seconds <= 0:
+        raise MediaError(ENCODE_FAILED)
+    return seconds
+
+
+async def _compress(path: Path, env: dict[str, str]) -> None:
+    """Encode a complete MP4, reserving room for audio and MP4 overhead."""
+    duration = await _duration(path, env)
+    dest = path.with_name("compressed.mp4")
+    # Target a slightly smaller size than Telegram accepts. Never truncate with -fs.
+    for fraction in (0.93, 0.75):
+        total_kbps = int(MAX_BYTES * 8 * fraction / (duration * 1000))
+        audio_kbps = 96 if total_kbps >= 600 else 64
+        video_kbps = min(5500, total_kbps - audio_kbps)
+        if video_kbps < 100:
+            break
+        edge = 1280 if video_kbps >= 1500 else 960 if video_kbps >= 750 else 640
+        scale = (
+            f"scale=w='min(iw,{edge})':h='min(ih,{edge})':"
+            "force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear"
+        )
+        cmd = _ffmpeg_input(path) + [
+            "-loglevel", "error", "-xerror", "-map", "0:V:0", "-map", "0:a:0?",
+            "-map_metadata", "-1", "-map_chapters", "-1",
+            "-vf", scale, "-fpsmax", "30", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-threads:v", "1", "-preset", "ultrafast",
+            "-crf", "22", "-maxrate", f"{video_kbps}k", "-bufsize", f"{video_kbps}k",
+            "-c:a", "aac", "-ac", "2", "-b:a", f"{audio_kbps}k",
+            "-movflags", "+faststart", dest.name,
+        ]
+        code, _ = await _run(cmd, path.parent, env)
+        if code or not dest.is_file() or not dest.stat().st_size:
+            print(f"media failure=encode exit={code}", flush=True)
+            raise MediaError(ENCODE_FAILED)
+        if dest.stat().st_size <= MAX_BYTES:
+            if await _duration(dest, env) + 0.5 < duration:
+                raise MediaError(ENCODE_FAILED)
+            dest.replace(path)
+            return
+    raise MediaError(ENCODE_FAILED)
 
 
 async def _run(command: list[str], folder: Path, env: dict[str, str]) -> tuple[int, bytes]:
