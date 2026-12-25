@@ -27,11 +27,16 @@ UNAVAILABLE = (
 TOO_BIG = "Исходный ролик больше 200 МБ. Пришли ссылку на видео поменьше."
 ENCODE_FAILED = "Не удалось сжать видео целиком для Telegram. Попробуй другой ролик."
 NO_SOUND = (
-    "В доступных мне дорожках этого ролика не удалось подтвердить звук. "
-    "Обычная ссылка без /sound вернёт видео, даже если оно немое."
+    "В доступных копиях нет звука, который я смог бы проверить. "
+    "Если есть своя дорожка, ответь ею на уже полученный MP4."
+)
+PAIR_UNAVAILABLE = (
+    "Instagram не предложил серверу пару видео и звука. В готовом MP4 тоже нет пригодного звука. "
+    "Если есть своя дорожка, ответь ею на уже полученный MP4."
 )
 SOUND_FAILED = "Не удалось подготовить и проверить MP4 со звуком. Попробуй /sound со ссылкой позже."
 INSTAGRAM = "https://www.instagram.com/"
+INPUT_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,mp3,ogg,wav"
 
 
 class MediaError(Exception):
@@ -69,15 +74,18 @@ async def resolve_share(link: str) -> str:
     raise MediaError("Открой ролик в браузере и пришли прямую ссылку из адресной строки.")
 
 
-def download_command(link: str, *, track: bool = False) -> list[str]:
-    # Use only representations of the same first video of the same post.
-    # Reuse the H.264 video instead of downloading a second, often VP9, copy.
+def download_command(link: str, *, track: bool = False, paired: bool = False) -> list[str]:
+    # A progressive MP4 with unknown codecs can match "b" even when it is silent.
+    # For /sound choose matching streams together, from a single extraction.
+    pair = f"bv[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]+ba[ext=m4a]"
     selector = "ba[ext=m4a]" if track else (
         f"b[ext=mp4][filesize<={MAX_BYTES}]/"
         f"b[ext=mp4][filesize_approx<={MAX_BYTES}][filesize<=?{MAX_BYTES}]/"
         f"b[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]/"
-        f"bv[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]+ba[ext=m4a]/bv*[ext=mp4]"
+        f"{pair}/bv*[ext=mp4]"
     )
+    if paired:
+        selector = f"{pair}/b[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]"
     return [
         sys.executable, "-m", "yt_dlp",
         "--ignore-config", "--no-cache-dir", "--no-plugin-dirs",
@@ -87,6 +95,7 @@ def download_command(link: str, *, track: bool = False) -> list[str]:
         "--max-filesize", str(MAX_INPUT_BYTES),
         "--ffmpeg-location", get_ffmpeg_exe(),
         "-f", selector,
+        *(["--no-simulate", "--print", "before_dl:paired=%(requested_formats.1.ext)s"] if paired else []),
         "-S", "vcodec:h264,acodec:aac,res:1080",
         "--merge-output-format", "mp4",
         "--no-progress", "--no-warnings", "--no-color",
@@ -116,10 +125,8 @@ async def download(
         except httpx.HTTPError:
             raise MediaError(UNAVAILABLE) from None
 
-    env = os.environ.copy()
-    for name in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "API_TOKEN"):
-        env.pop(name, None)
-    command = download_command(link)
+    env = _media_env()
+    command = download_command(link, paired=True) if sound else download_command(link)
     try:
         async with asyncio.timeout(TIMEOUT):
             code, output = await _fetch(command, folder, env)
@@ -137,6 +144,8 @@ async def download(
             release = "missing"
         # Log only fixed categories. yt-dlp output can contain private links.
         print(f"media site={service} failure={reason} exit={code} yt-dlp={release}", flush=True)
+        if sound and reason == "format":
+            raise MediaError("Instagram не предоставил серверу версию со звуком для этого ролика.")
         raise MediaError(message)
     if path.stat().st_size > MAX_INPUT_BYTES:
         raise MediaError(TOO_BIG)
@@ -152,7 +161,13 @@ async def download(
         # Check the actual file to be sent, including after compression.
         try:
             async with asyncio.timeout(90):
-                notice = await _prepare_audio(link, path, env, sound)
+                if sound and b"paired=m4a" in output.splitlines():
+                    print("media mode=paired", flush=True)
+                    notice = await _verify_pair(path, env)
+                else:
+                    if sound:
+                        print("media mode=progressive pair=unavailable", flush=True)
+                    notice = await _prepare_audio(link, path, env, sound)
         except _AudioError:
             raise
         except (TimeoutError, OSError, MediaError):
@@ -165,11 +180,18 @@ async def download(
     return path
 
 
+def _media_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for name in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "API_TOKEN", "WEBHOOK_SECRET"):
+        env.pop(name, None)
+    return env
+
+
 def _ffmpeg_input(path: Path) -> list[str]:
     return [
         get_ffmpeg_exe(), "-hide_banner", "-nostdin", "-nostats", "-y",
         "-threads", "1", "-filter_threads", "1", "-protocol_whitelist", "file",
-        "-i", path.name,
+        "-format_whitelist", INPUT_FORMATS, "-i", path.name,
     ]
 
 
@@ -190,11 +212,15 @@ async def _duration(path: Path, env: dict[str, str], *, audio_only: bool = False
     return seconds
 
 
-async def _audio_state(path: Path, env: dict[str, str], *, mono: bool = False) -> str:
+async def _audio_state(
+    path: Path, env: dict[str, str], *, mono: bool = False, expected_duration: float | None = None,
+) -> str:
     filters = "aformat=channel_layouts=mono,volumedetect" if mono else "volumedetect"
     code, output = await _run(
         _ffmpeg_input(path) + [
-            "-map", "0:a:0", "-vn", "-af", filters, "-f", "null", "-",
+            "-map", "0:a:0", "-vn", "-af", filters,
+            *(["-progress", "pipe:1"] if expected_duration is not None else []),
+            "-f", "null", "-",
         ],
         path.parent, env,
     )
@@ -206,9 +232,52 @@ async def _audio_state(path: Path, env: dict[str, str], *, mono: bool = False) -
     print(f"media peak_db={float(peak[1]):.1f} mono={int(mono)}", flush=True)
     if float(peak[1]) < -60:
         return "very_quiet"
+    if expected_duration is not None:
+        timestamps = re.findall(rb"^out_time_us=(\d+)", output, re.M)
+        if not timestamps or abs(int(timestamps[-1]) / 1_000_000 - expected_duration) > 0.5:
+            return "duration_mismatch"
     if b"Audio: aac (HE-AAC" in output:
         return "he_aac"
     return "signal"
+
+
+async def _verify_pair(path: Path, env: dict[str, str]) -> str:
+    """Check both streams of the player rendition. Never accept a video-only result."""
+    duration = await _duration(path, env)
+    state = await _audio_state(path, env, expected_duration=duration)
+    print(f"media paired_audio={state}", flush=True)
+    if state == "duration_mismatch":
+        raise _AudioError("Длительность звука не совпала с видео. Файл не отправлен.")
+    if state in {"silent", "very_quiet", "no_samples"}:
+        raise _AudioError("Плеер отдал аудиодорожку, но в ней тишина или очень слабый сигнал.")
+    if state not in {"signal", "he_aac"}:
+        raise _AudioError(NO_SOUND)
+    if state == "he_aac" or await _audio_state(path, env, mono=True) != "signal":
+        if not await _replace_audio(path, env):
+            raise _AudioError(SOUND_FAILED)
+    return "Собрал видео и звук из одной версии плеера Instagram."
+
+
+async def attach_audio(video: Path, audio: Path) -> Path:
+    """Mux a matching user-provided track into the replied-to MP4 locally."""
+    if video.parent != audio.parent or video == audio:
+        raise MediaError("Не удалось открыть файлы.")
+    env = _media_env()
+    try:
+        async with asyncio.timeout(90):
+            duration = await _duration(video, env)
+            if abs(await _duration(audio, env, audio_only=True) - duration) > 0.5:
+                raise _AudioError(f"Длина видео — {duration:.1f} с. Пришли дорожку той же длины.")
+            state = await _audio_state(audio, env, expected_duration=duration)
+            if state not in {"signal", "he_aac"}:
+                raise _AudioError("В присланном файле нет подходящего звука. Проверь дорожку и её длину.")
+            if not await _replace_audio(video, env, track=audio):
+                raise _AudioError("Не удалось соединить файлы целиком. Проверь формат и длину дорожки.")
+            return video
+    except _AudioError:
+        raise
+    except (MediaError, TimeoutError, OSError):
+        raise MediaError("Не удалось прочитать файлы. Нужны MP4 и звуковая дорожка такой же длины.") from None
 
 
 async def _prepare_audio(link: str, path: Path, env: dict[str, str], sound: bool) -> str | None:
@@ -231,12 +300,15 @@ async def _prepare_audio(link: str, path: Path, env: dict[str, str], sound: bool
                         raise _AudioError(SOUND_FAILED)
             else:
                 print("media alternate_audio=unavailable", flush=True)
+                if sound and not has_signal:
+                    raise _AudioError(PAIR_UNAVAILABLE)
         finally:
             track.unlink(missing_ok=True)
         if not has_signal:
             if sound:
                 raise _AudioError(NO_SOUND)
-            return "Не удалось подтвердить звук в доступных версиях ролика. Отправляю видео как есть."
+            return ("В этой копии звук не подтверждён. Попробуй /sound со ссылкой "
+                    "или ответь на видео своей аудиодорожкой такой же длины.")
 
     if sound or state == "he_aac":
         # If the post offers only the embedded track, the document route still
@@ -259,7 +331,8 @@ async def _replace_audio(path: Path, env: dict[str, str], *, track: Path | None 
         if abs(await _duration(track, env, audio_only=True) - duration) > 0.5:
             print("media audio=duration_mismatch", flush=True)
             return False
-        inputs.extend(["-threads", "1", "-protocol_whitelist", "file", "-i", track.name])
+        inputs.extend(["-threads", "1", "-protocol_whitelist", "file",
+                       "-format_whitelist", INPUT_FORMATS, "-i", track.name])
         audio_map = "1:a:0"
     # Opposite-polarity stereo can disappear on a phone's mono speaker.
     # Preserve stereo unless we measured signal but it vanishes in mono.
@@ -282,7 +355,7 @@ async def _replace_audio(path: Path, env: dict[str, str], *, track: Path | None 
         if code or not dest.is_file() or not 0 < dest.stat().st_size <= MAX_BYTES:
             print("media audio=conversion_skipped original_kept", flush=True)
             return False
-        if (await _audio_state(dest, env, mono=True) != "signal" or
+        if (await _audio_state(dest, env, mono=True, expected_duration=duration) != "signal" or
                 abs(await _duration(dest, env) - duration) > 0.5):
             print("media audio=verification_failed original_kept", flush=True)
             return False

@@ -12,11 +12,12 @@ from tempfile import TemporaryDirectory
 
 from dotenv import load_dotenv
 from telegram import InputFile, Update
+from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, InvalidToken, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from links import extract_link
-from media import INSTAGRAM, MediaError, download
+from media import INSTAGRAM, MediaError, attach_audio, download
 
 HELP = (
     "Пришли ссылку на публичное видео из TikTok или Instagram. "
@@ -25,17 +26,58 @@ HELP = (
     "Отправляй по одной ссылке за раз. Принимаю ролики до 200 МБ. "
     "Если видео больше 49 МБ, сожму его и пришлю одним файлом.\n\n"
     "Если ролик из Instagram пришёл без звука, отправь /sound и ссылку "
-    "одним сообщением. Попробую другую аудиодорожку и пришлю MP4 файлом.\n\n"
+    "одним сообщением. Проверю потоки плеера и пришлю MP4 со звуком файлом.\n\n"
+    "Если у тебя есть своя аудиодорожка той же длины, ответь ею на MP4 в этом чате. "
+    "Подойдут MP3, M4A, WAV, OGG и голосовые сообщения. Каждый файл до 20 МБ.\n\n"
     "Скачивай только видео, на использование которых у тебя есть разрешение."
 )
 SOUND_USAGE = "Отправь /sound и ссылку на публичное видео из Instagram одним сообщением."
 SOUND_CAPTION = "В файле есть аудиосигнал. Если в Telegram тихо, открой MP4 в другом плеере."
+REPLY_USAGE = "Нажми «Ответить» на MP4 в этом чате и отправь свою аудиодорожку той же длины."
+SIZE_ERROR = "Для замены звука через Telegram видео и аудио должны быть до 20 МБ каждое."
 # Limit peak memory on small servers running the media downloader.
 MAX_ACTIVE = 1
 
 
 async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Твой Telegram ID — {update.effective_user.id}")
+
+
+def _audio_upload(message):
+    if message.audio or message.voice:
+        return message.audio or message.voice
+    doc = message.document
+    if doc and Path(doc.file_name or "").suffix.lower() in {".mp3", ".m4a", ".wav", ".ogg"}:
+        return doc
+    return None
+
+
+async def _attach_reply(message, bot, audio, folder: Path) -> Path:
+    reply = message.reply_to_message
+    if (not reply or reply.chat_id != message.chat_id or not reply.from_user
+            or reply.from_user.id not in {message.from_user.id, bot.id}):
+        raise MediaError(REPLY_USAGE)
+    video = reply.video or reply.animation or reply.document
+    if not video or not (video.mime_type == "video/mp4"
+                         or Path(video.file_name or "").suffix.lower() == ".mp4"
+                         or (reply.video and not video.mime_type)):
+        raise MediaError(REPLY_USAGE)
+
+    limit = FileSizeLimit.FILESIZE_DOWNLOAD
+    if any((item.file_size or 0) > limit for item in (video, audio)):
+        raise MediaError(SIZE_ERROR)
+    # Use Telegram IDs only, and never pass user filenames to the filesystem.
+    clip, track = folder / "clip.mp4", folder / "track.m4a"
+    for item, dest in ((video, clip), (audio, track)):
+        file = await bot.get_file(item.file_id)
+        if not (file.file_path or "").startswith(bot.base_file_url + "/"):
+            raise MediaError("Telegram не вернул файл. Отправь его заново.")
+        if not 0 < (file.file_size or item.file_size or 0) <= limit:
+            raise MediaError(SIZE_ERROR)
+        await file.download_to_drive(custom_path=dest, read_timeout=60)
+        if not 0 < dest.stat().st_size <= limit:
+            raise MediaError(SIZE_ERROR)
+    return await attach_audio(clip, track)
 
 
 async def _send_media(message, path: Path, sound: bool, caption: str | None, mark):
@@ -79,7 +121,11 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if sound and not instagram:
         await message.reply_text(SOUND_USAGE)
         return
-    if not link:
+    audio = _audio_upload(message) if not link else None
+    if audio and not message.reply_to_message:
+        await message.reply_text(REPLY_USAGE)
+        return
+    if not link and not audio:
         await message.reply_text(HELP)
         return
 
@@ -105,9 +151,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     active.add(user)
     try:
-        status = await message.reply_text(
-            "Проверяю другую аудиодорожку ролика…" if sound else "Скачиваю видео…"
-        )
+        status_text = "Проверяю потоки плеера Instagram…" if sound else "Скачиваю видео…"
+        status = await message.reply_text("Добавляю твою аудиодорожку…" if audio else status_text)
         mark("status")
 
         async def on_compress():
@@ -123,28 +168,32 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             with TemporaryDirectory(prefix="video-bot-") as temp:
-                options = {}
-                if sound:
-                    options["sound"] = True
-                if instagram:
-                    options["on_audio_notice"] = on_audio_notice
-                path = await download(link, Path(temp), on_compress=on_compress, **options)
+                if audio:
+                    path = await _attach_reply(message, context.bot, audio, Path(temp))
+                    caption = "Добавил твою аудиодорожку."
+                else:
+                    options = {}
+                    if sound:
+                        options["sound"] = True
+                    if instagram:
+                        options["on_audio_notice"] = on_audio_notice
+                    path = await download(link, Path(temp), on_compress=on_compress, **options)
                 if "download" in timings:
                     mark("compression")
                     with suppress(TelegramError):
                         await status.edit_text("Видео сжато. Отправляю в Telegram…")
                 else:
                     mark("download")
-                await _send_media(message, path, sound, caption, mark)
+                await _send_media(message, path, sound or bool(audio), caption, mark)
                 # Only report successful deliveries, without URLs or user data.
                 durations = " ".join(f"{key}={value:.1f}s" for key, value in timings.items())
                 print(f"video_timing {durations} size_mb={path.stat().st_size/1_000_000:.1f}", flush=True)
         except MediaError as error:
             await status.edit_text(str(error))
         except TimeoutError:
-            await status.edit_text("Сайт слишком долго отвечает. Попробуй ещё раз позже.")
+            await status.edit_text("Обработка заняла слишком много времени. Попробуй ещё раз позже.")
         except TelegramError:
-            await status.edit_text("Не получилось отправить видео в Telegram. Попробуй ещё раз позже.")
+            await status.edit_text("Не удалось передать файл через Telegram. Попробуй ещё раз позже.")
         except OSError:
             await status.edit_text("Не получилось подготовить файл. Сообщи владельцу бота.")
         else:
