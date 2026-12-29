@@ -31,11 +31,13 @@ _MAX_PHOTO = 25_000_000
 _MAX_PAGE = 6_000_000
 
 
-def is_candidate(link: str) -> bool:
+def is_candidate(link: str, *, probe_video: bool = False) -> bool:
     url = urlsplit(link)
     if url.hostname in _IG_PAGES:
         return url.path.startswith(("/p/", "/share/"))
-    return url.hostname in _TT_PAGES and not (url.path.startswith("/@") and "/video/" in url.path)
+    return url.hostname in _TT_PAGES and (
+        probe_video or not (url.path.startswith("/@") and "/video/" in url.path)
+    )
 
 
 def _allowed(url: str, domains: tuple[str, ...], media: bool) -> bool:
@@ -129,9 +131,10 @@ async def _slide(client, folder, index, kind, urls, cdn, referer, encoder):
 async def download_post(
     link: str, folder: Path, encoder: asyncio.Lock,
     progress: Callable[[str], Awaitable[None]], *, carousel_hint: bool = False,
+    probe_video: bool = False,
 ) -> tuple[str, list[tuple[str, Path]]]:
     """Return the actual post link and a complete album, or [] for a normal video."""
-    if not is_candidate(link):
+    if not is_candidate(link, probe_video=probe_video):
         return link, []
     if link.startswith(SHARE):
         try:
@@ -155,10 +158,11 @@ async def download_post(
         if instagram:
             slides = await instagram_post(link, get_page, carousel_hint=carousel_hint)
         else:
-            slides = await tiktok_post(link, get_page)
+            slides = await tiktok_post(link, get_page, probe_video=probe_video)
         if not slides:
             return link, []
-        await progress(f"Скачиваю публикацию. Фото и видео — {len(slides)}.")
+        await progress("Скачиваю фото…" if len(slides) == 1 and slides[0][0] == "photo"
+                       else f"Скачиваю публикацию. Фото и видео — {len(slides)}.")
         # A post uses a single queue slot and a single in-flight download.
         # Stage the full post before sending any part to avoid missing slides.
         files = []

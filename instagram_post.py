@@ -1,12 +1,14 @@
 """Read the public Instagram post, keeping every slide in the published order."""
 
 from collections.abc import Awaitable, Callable
+from html.parser import HTMLParser
 import json
 import re
 from urllib.parse import urlsplit
 
 import httpx
 
+from links import extract_link
 from media import MediaError
 
 INCOMPLETE = (
@@ -17,6 +19,45 @@ INCOMPLETE = (
 # embedded data objects, never execute JavaScript or parse the visible caption.
 _DATA = re.compile(r'"(contextJSON|shortcode_media|xdt_shortcode_media|if_not_gated_logged_out)"\s*:\s*')
 _DECODER = json.JSONDecoder()
+
+
+class _PhotoEmbed(HTMLParser):
+    """A single-photo embed can have contextJSON:null and no structured media."""
+
+    def __init__(self, code: str):
+        super().__init__()
+        self.target = f"https://www.instagram.com/p/{code}/"
+        self.depth = 0
+        self.urls: list[str] = []
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        if tag == "div":
+            if "data-media-type" in attrs:
+                # Sidecars and video embeds have the very same image tag as
+                # a photo post. Their image is just a preview and must be ignored.
+                self.depth = 0
+                if (attrs["data-media-type"] == "GraphImage"
+                        and extract_link(attrs.get("data-permalink") or "") == self.target):
+                    self.depth = 1
+            elif self.depth:
+                self.depth += 1
+        if not self.depth or tag != "img" or self.urls:
+            return
+        if "EmbeddedMediaImage" not in (attrs.get("class") or "").split():
+            return
+        # HTMLParser decodes &amp; exactly once, preserving signed CDN queries.
+        widths = re.findall(r"(https://[^\s]+)\s+(\d{1,6})w(?:\s*,|\s*$)",
+                            attrs.get("srcset") or "")
+        urls = [url for url, _ in sorted(widths, key=lambda pair: int(pair[1]), reverse=True)]
+        src = attrs.get("src") or ""
+        if src.startswith("https://"):
+            urls.insert(1, src)
+        self.urls = list(dict.fromkeys(urls))
+
+    def handle_endtag(self, tag):
+        if tag == "div" and self.depth:
+            self.depth -= 1
 
 
 def _payloads(html: str):
@@ -93,6 +134,12 @@ def parse_instagram(html: str, code: str) -> list[tuple[str, list[str]]] | None:
                 or (count is not None and str(count) != str(len(nodes)))):
             raise MediaError(INCOMPLETE)
         return [_slide(node) for node in nodes]
+    if "GraphImage" in html and "EmbeddedMediaImage" in html:
+        photo = _PhotoEmbed(code)
+        photo.feed(html)
+        photo.close()
+        if photo.urls:
+            return [("photo", photo.urls)]
     return None
 
 

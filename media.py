@@ -32,6 +32,10 @@ class MediaError(Exception):
     """Only messages safe to show to the user."""
 
 
+class NoVideoFormat(MediaError):
+    """The post may contain photos instead of a downloadable video."""
+
+
 async def resolve_share(link: str) -> str:
     """Follow Instagram share redirects, checking every target before connecting."""
     async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
@@ -118,6 +122,8 @@ async def download(
             release = "missing"
         # Log only fixed categories. yt-dlp output can contain private links.
         print(f"media site={service} failure={reason} exit={code} yt-dlp={release}", flush=True)
+        if reason in {"no_video", "format", "extractor"}:
+            raise NoVideoFormat(message)
         raise MediaError(message)
     return await prepare_video(path, on_compress=on_compress)
 

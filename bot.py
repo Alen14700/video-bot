@@ -20,7 +20,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from album_send import send_album
 from links import extract_link
-from media import MediaError, download
+from media import MediaError, NoVideoFormat, download
 from post_download import download_post, is_candidate
 
 # The total includes active jobs. Only encoding needs exclusive access.
@@ -28,7 +28,7 @@ PARALLEL_LIMIT = 5
 QUEUE_LIMIT = 100
 
 HELP = (
-    "Пришли ссылку на открытое видео или карусель из TikTok или Instagram. "
+    "Пришли ссылку на открытое фото, видео или карусель из TikTok или Instagram. "
     "Фото и видео из поста пришлю вместе и в исходном порядке. "
     "Если их больше 10, разобью на несколько альбомов.\n\n"
     "В приложении выбери «Поделиться» → «Копировать ссылку». "
@@ -233,24 +233,29 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
         timings[stage] = now - stage_start
         stage_start = now
 
+    async def send_post(source, files):
+        mark("download")
+        async with job.album_lock:
+            await send_album(message, source, files)
+        mark("send_album")
+        print(f"album items={len(files)} download={timings['download']:.1f}s "
+              f"send={timings['send_album']:.1f}s", flush=True)
+
     if job.initial_queue_position:
         await job.progress(job.start_notice)
     mark("status")
 
     with TemporaryDirectory(prefix="video-bot-") as temp:
         folder = Path(temp)
-        if is_candidate(link):
+        checked_post = is_candidate(link)
+        if checked_post:
             original = message.text or message.caption or ""
             link, files = await download_post(
-                link, folder, encoder, job.progress, carousel_hint="img_index=" in original,
+                link, folder, encoder, job.progress,
+                carousel_hint=bool(re.search(r"[?&]img_index=(?:[2-9]|[1-9]\d+)(?!\d)", original)),
             )
             if files:
-                mark("download")
-                async with job.album_lock:
-                    await send_album(message, link, files)
-                mark("send_album")
-                print(f"album items={len(files)} download={timings['download']:.1f}s "
-                      f"send={timings['send_album']:.1f}s", flush=True)
+                await send_post(link, files)
                 return
 
         # media.download calls on_compress only for large clips, immediately
@@ -264,7 +269,20 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
                 mark("encoder_wait")
                 await job.progress("Сжимаю видео для Telegram… Это может занять несколько минут.")
 
-            path = await download(link, folder, on_compress=on_compress)
+            try:
+                path = await download(link, folder, on_compress=on_compress)
+            except NoVideoFormat:
+                # Some TikTok photo posts are shared as /@author/video/id.
+                # Only probe when the ordinary downloader found no video.
+                if checked_post or not is_candidate(link, probe_video=True):
+                    raise
+                source, files = await download_post(
+                    link, folder, encoder, job.progress, probe_video=True,
+                )
+                if not files:
+                    raise
+                await send_post(source, files)
+                return
         if "download" in timings:
             mark("compression")
             await job.progress("Видео сжато. Отправляю в Telegram…")
