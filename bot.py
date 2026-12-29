@@ -1,4 +1,4 @@
-"""Telegram bot for public TikTok and Instagram videos."""
+"""Telegram bot for public TikTok and Instagram posts."""
 
 import asyncio
 from contextlib import AsyncExitStack, suppress
@@ -18,24 +18,28 @@ from telegram import InputFile, Message, ReplyParameters, Update
 from telegram.error import BadRequest, InvalidToken, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+from album_send import send_album
 from links import extract_link
 from media import MediaError, download
+from post_download import download_post, is_candidate
 
 # The total includes active jobs. Only encoding needs exclusive access.
 PARALLEL_LIMIT = 5
 QUEUE_LIMIT = 100
 
 HELP = (
-    "Пришли ссылку на публичное видео из TikTok или Instagram. "
-    "Я отправлю ролик прямо сюда.\n\n"
+    "Пришли ссылку на открытое видео или карусель из TikTok или Instagram. "
+    "Фото и видео из поста пришлю вместе и в исходном порядке. "
+    "Если их больше 10, разобью на несколько альбомов.\n\n"
     "В приложении выбери «Поделиться» → «Копировать ссылку». "
     "Присылай по одной ссылке в сообщении. Ждать между сообщениями не нужно. "
-    f"Скачиваю до {PARALLEL_LIMIT} роликов одновременно и отправляю по готовности. "
-    f"Всего принимаю до {QUEUE_LIMIT} роликов, включая те, что уже в работе. "
+    f"Обрабатываю до {PARALLEL_LIMIT} ссылок одновременно и отправляю по готовности. "
+    f"Всего принимаю до {QUEUE_LIMIT} ссылок, включая те, что уже в работе. "
+    "Карусель занимает одно место. "
     "Проверить свои загрузки — /queue.\n\n"
     "Принимаю ролики до 200 МБ. "
     "Если видео больше 49 МБ, сожму его и пришлю одним файлом.\n\n"
-    "Скачивай только видео, на использование которых у тебя есть разрешение."
+    "Скачивай только материалы, на использование которых у тебя есть разрешение."
 )
 
 
@@ -44,6 +48,7 @@ class Job:
     message: Message
     link: str
     initial_queue_position: int  # Zero means the job received a slot immediately.
+    album_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     accepted: float = field(default_factory=time.monotonic)
     notified: asyncio.Event = field(default_factory=asyncio.Event)
     status: Message | None = None
@@ -51,6 +56,10 @@ class Job:
     @property
     def reply_to(self) -> ReplyParameters:
         return ReplyParameters(self.message.message_id, allow_sending_without_reply=True)
+
+    @property
+    def start_notice(self) -> str:
+        return "Проверяю публикацию…" if is_candidate(self.link) else "Скачиваю видео…"
 
     async def progress(self, text: str) -> None:
         if self.status:
@@ -76,8 +85,8 @@ def queue_status(jobs: list[Job], chat_id: int) -> str:
     if not jobs:
         return (
             "Очередь пуста.\n"
-            f"Одновременно могу обрабатывать до {PARALLEL_LIMIT} видео. "
-            f"Общий лимит — {QUEUE_LIMIT} видео."
+            f"Одновременно могу обрабатывать до {PARALLEL_LIMIT} ссылок. "
+            f"Общий лимит — {QUEUE_LIMIT} ссылок."
         )
     active, waiting = jobs[:PARALLEL_LIMIT], jobs[PARALLEL_LIMIT:]
     mine = sum(job.message.chat_id == chat_id for job in active)
@@ -85,7 +94,7 @@ def queue_status(jobs: list[Job], chat_id: int) -> str:
     summary = (
         f"В работе — {len(active)} из {PARALLEL_LIMIT}. В очереди — {len(waiting)}.\n"
         f"Всего занято мест — {len(jobs)} из {QUEUE_LIMIT}.\n"
-        f"Твоих видео в работе — {mine}."
+        f"Твоих ссылок в работе — {mine}."
     )
     if positions:
         summary += "\nТвои места в очереди — " + ", ".join(positions) + "."
@@ -119,12 +128,17 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     job = Job(message, link, max(0, len(jobs) + 1 - PARALLEL_LIMIT))
     if len(jobs) >= QUEUE_LIMIT:
         await message.reply_text(
-            f"Очередь заполнена. Уже принято {QUEUE_LIMIT} роликов. "
-            "Эта ссылка не добавлена. Пришли её после отправки одного из видео.",
+            f"Очередь заполнена. Уже принято {QUEUE_LIMIT} ссылок. "
+            "Пришли эту ссылку повторно, когда освободится место.",
             reply_parameters=job.reply_to,
         )
         return
 
+    # Parts of two long albums must not alternate in the same chat.
+    for previous in jobs:
+        if previous.message.chat_id == message.chat_id:
+            job.album_lock = previous.album_lock
+            break
     jobs.append(job)
     if not job.initial_queue_position:
         # Start on demand. The Render webhook replaces post_init.
@@ -132,9 +146,9 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             worker(job, jobs, context.bot_data["encoder"]), name="video-worker"
         )
     try:
-        notice = "Скачиваю видео…"
+        notice = job.start_notice
         if job.initial_queue_position:
-            notice = (f"Уже обрабатываю {PARALLEL_LIMIT} видео. "
+            notice = (f"Уже обрабатываю {PARALLEL_LIMIT} ссылок. "
                       f"Добавил в очередь. Твоё место — {job.initial_queue_position}.")
         with suppress(TelegramError):
             job.status = await message.reply_text(notice, reply_parameters=job.reply_to)
@@ -153,7 +167,7 @@ async def worker(job: Job, jobs: list[Job], encoder: asyncio.Lock) -> None:
             # Even an error reporting the result must not strand later jobs.
             print(f"video_job failure={type(error).__name__}", flush=True)
             with suppress(Exception):
-                await job.fail("Не удалось обработать этот ролик. Попробуй ещё раз позже.")
+                await job.fail("Не удалось обработать эту ссылку. Попробуй ещё раз позже.")
         finally:
             jobs.remove(job)
         # Any worker can finish first. Without yielding, claim the oldest
@@ -220,10 +234,25 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
         stage_start = now
 
     if job.initial_queue_position:
-        await job.progress("Скачиваю видео…")
+        await job.progress(job.start_notice)
     mark("status")
 
     with TemporaryDirectory(prefix="video-bot-") as temp:
+        folder = Path(temp)
+        if is_candidate(link):
+            original = message.text or message.caption or ""
+            link, files = await download_post(
+                link, folder, encoder, job.progress, carousel_hint="img_index=" in original,
+            )
+            if files:
+                mark("download")
+                async with job.album_lock:
+                    await send_album(message, link, files)
+                mark("send_album")
+                print(f"album items={len(files)} download={timings['download']:.1f}s "
+                      f"send={timings['send_album']:.1f}s", flush=True)
+                return
+
         # media.download calls on_compress only for large clips, immediately
         # before encoding. Release the lock on failure or before uploading.
         async with AsyncExitStack() as stack:
@@ -235,7 +264,7 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
                 mark("encoder_wait")
                 await job.progress("Сжимаю видео для Telegram… Это может занять несколько минут.")
 
-            path = await download(link, Path(temp), on_compress=on_compress)
+            path = await download(link, folder, on_compress=on_compress)
         if "download" in timings:
             mark("compression")
             await job.progress("Видео сжато. Отправляю в Telegram…")

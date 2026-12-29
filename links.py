@@ -1,4 +1,4 @@
-"""Pick a single video URL from a message copied from a sharing dialog."""
+"""Pick a single public post URL from a message copied from a sharing dialog."""
 
 import re
 
@@ -9,7 +9,7 @@ _LINK = re.compile(
     r"""(/[^\s<>"«»]+)""",
     re.IGNORECASE,
 )
-_TIKTOK = re.compile(r"/(?:@[\w.-]{1,64}|share)/video/[0-9]{1,20}", re.ASCII)
+_TIKTOK = re.compile(r"/(?:@[\w.-]{1,64}|share)/(?:video|photo)/[0-9]{1,20}", re.ASCII)
 _INSTAGRAM = re.compile(
     r"/(?:(?!share/)\w[\w.]{0,29}/)?(p|reels?|tv)/([\w-]{1,64})", re.ASCII
 )

@@ -119,6 +119,13 @@ async def download(
         # Log only fixed categories. yt-dlp output can contain private links.
         print(f"media site={service} failure={reason} exit={code} yt-dlp={release}", flush=True)
         raise MediaError(message)
+    return await prepare_video(path, on_compress=on_compress)
+
+
+async def prepare_video(
+    path: Path, *, on_compress: Callable[[], Awaitable[None]] | None = None,
+) -> Path:
+    """Apply the same full-length compression policy to single videos and slides."""
     if path.stat().st_size > MAX_INPUT_BYTES:
         raise MediaError(TOO_BIG)
     if path.stat().st_size > MAX_BYTES:
@@ -126,7 +133,8 @@ async def download(
             await on_compress()
         try:
             async with asyncio.timeout(ENCODE_TIMEOUT):
-                await _compress(path, env)
+                await _compress(path, {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP")
+                                       if k in os.environ})
         except TimeoutError:
             raise MediaError("Сервер не успел сжать видео за 10 минут. Попробуй ролик покороче.") from None
     return path
