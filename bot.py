@@ -20,7 +20,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from album_send import send_album
 from links import extract_link
-from media import MediaError, NoVideoFormat, download
+from media import MediaError, NoVideoFormat, _ffmpeg_input, _run, download
 from post_download import download_post, is_candidate
 
 # The total includes active jobs. Only encoding needs exclusive access.
@@ -194,11 +194,38 @@ async def run_job(job: Job, encoder: asyncio.Lock) -> None:
                 await job.status.delete()
 
 
-async def upload(job: Job, path: Path, *, document: bool = False) -> None:
+NO_SOUND = "🔇 В видео нет звука"
+
+
+async def without_sound(path: Path) -> bool:
+    """Inspect the final file. An inconclusive probe must never prevent delivery."""
+    try:
+        if path.stat().st_size < 128:
+            return False
+        # Skip leading silence and stop at the first audible frame. Decode
+        # only audio, so even a long video normally needs very little CPU.
+        command = _ffmpeg_input(path) + [
+            "-loglevel", "error", "-xerror", "-map", "0:a:0",
+            "-af", "silenceremove=start_periods=1:start_threshold=-80dB:detection=peak:window=0",
+            "-frames:a", "1", "-f", "framecrc", "-",
+        ]
+        env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "TEMP") if key in os.environ}
+        async with asyncio.timeout(8):
+            code, output = await _run(command, path.parent, env)
+        if code:
+            return b"matches no streams" in output
+        return b"#media_type 0: audio" in output and not re.search(rb"^0,", output, re.M)
+    except (OSError, RuntimeError, TimeoutError, ValueError):
+        return False
+
+
+async def upload(job: Job, path: Path, *, document: bool = False, caption: str | None = None) -> None:
     # Retry a short explicit rate limit once. Never replay an ambiguous
     # network timeout, since Telegram may already have delivered the file.
     send = job.message.reply_document if document else job.message.reply_video
     options = {} if document else {"supports_streaming": True}
+    if caption:
+        options["caption"] = caption
     for attempt in range(2):
         try:
             with path.open("rb") as video:
@@ -235,6 +262,11 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
 
     async def send_post(source, files):
         mark("download")
+        silent = [str(i) for i, (kind, path) in enumerate(files, 1)
+                  if kind == "video" and await without_sound(path)]
+        if silent:
+            note = NO_SOUND if len(files) == 1 else "🔇 Без звука в публикации — № " + ", ".join(silent)
+            source += "\n" + note
         async with job.album_lock:
             await send_album(message, source, files)
         mark("send_album")
@@ -288,13 +320,14 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
             await job.progress("Видео сжато. Отправляю в Telegram…")
         else:
             mark("download")
+        caption = NO_SOUND if await without_sound(path) else None
         try:
-            await upload(job, path)
+            await upload(job, path, caption=caption)
             mark("send_video")
         except BadRequest:
             mark("rejected_video")
             # Telegram may accept an unusual MP4 codec only as a file.
-            await upload(job, path, document=True)
+            await upload(job, path, document=True, caption=caption)
             mark("send_document")
         # Only report successful deliveries, without URLs or user data.
         durations = " ".join(f"{key}={value:.1f}s" for key, value in timings.items())
