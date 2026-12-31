@@ -5,7 +5,8 @@ import re
 
 _LINK = re.compile(
     r"(?<![\w./:@=+%-])(?:https://)?"
-    r"((?:(?:www|m|vm|vt)\.)?(?:tiktok|instagram)\.com)"
+    r"((?:(?:www|m|vm|vt)\.)?(?:tiktok|instagram)\.com"
+    r"|(?:(?:www|m)\.)?youtube\.com|(?:www\.)?youtu\.be)"
     r"""(/[^\s<>"«»]+)""",
     re.IGNORECASE,
 )
@@ -14,6 +15,7 @@ _INSTAGRAM = re.compile(
     r"/(?:(?!share/)\w[\w.]{0,29}/)?(p|reels?|tv)/([\w-]{1,64})", re.ASCII
 )
 _SHARE = re.compile(r"/share/(?:(?:reel|p)/)?[\w-]{1,64}", re.ASCII)
+SHORTS = "https://www.youtube.com/shorts/"
 
 
 def extract_link(text: str) -> str | None:
@@ -26,7 +28,12 @@ def extract_link(text: str) -> str | None:
             continue
         path = path.rstrip(".,!;:)]}…'”").removesuffix("/")
 
-        if host in {"tiktok.com", "www.tiktok.com", "m.tiktok.com"}:
+        if host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtu.be"}:
+            prefix = "/" if host.endswith("youtu.be") else "/shorts/"
+            short = re.fullmatch(prefix + r"([A-Za-z0-9_-]{11})", path)
+            if short:
+                return SHORTS + short[1]
+        elif host in {"tiktok.com", "www.tiktok.com", "m.tiktok.com"}:
             if _TIKTOK.fullmatch(path):
                 return f"https://www.tiktok.com{path}"
             if re.fullmatch(r"/t/\w{1,64}", path, re.ASCII):

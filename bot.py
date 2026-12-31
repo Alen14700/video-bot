@@ -38,11 +38,11 @@ VideoCache = dict[tuple[int, str], tuple[float, str, str | None]]
 def release() -> str:
     commit = os.getenv("RENDER_GIT_COMMIT", "").strip()
     revision = " · " + commit[:7] if re.fullmatch("[a-fA-F0-9]{7,64}", commit) else ""
-    return "Reels 3.1" + revision
+    return "VideoBot 4.0 · Shorts" + revision
 
 
 HELP = (
-    "Пришли ссылку на открытое фото, видео или карусель из TikTok или Instagram. "
+    "Пришли ссылку на YouTube Shorts или открытое фото, видео или карусель из TikTok или Instagram. "
     "Фото и видео из поста пришлю вместе и в исходном порядке. "
     "Если их больше 10, разобью на несколько альбомов.\n\n"
     "В приложении выбери «Поделиться» → «Копировать ссылку». "
@@ -331,6 +331,7 @@ def remember_video(job: Job, sent: Message, caption: str | None) -> None:
     # Skip short redirects and ambiguous posts that can resolve to slides.
     if not sent.video or not re.fullmatch(
         r"https://www\.(?:instagram\.com/(?:reels?|tv)/[\w-]{1,28}/"
+        r"|youtube\.com/shorts/[A-Za-z0-9_-]{11}"
         r"|tiktok\.com/@[\w.-]{1,64}/video/\d{1,20})", job.link, re.ASCII
     ):
         return

@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from imageio_ffmpeg import get_ffmpeg_exe
 
-from links import extract_link
+from links import SHORTS, extract_link
 
 MAX_BYTES = 49_000_000
 MAX_INPUT_BYTES = 200_000_000
@@ -69,26 +69,36 @@ async def resolve_share(link: str) -> str:
 
 
 def download_command(link: str) -> list[str]:
+    youtube = link.startswith(SHORTS)
+    # Preserve the separate audio stream if a ready-to-send MP4 is unavailable.
+    # A bare video-only format is never the final choice for YouTube.
+    formats = (
+        f"b[ext=mp4][filesize<={MAX_BYTES}]/"
+        f"b[ext=mp4][filesize_approx<={MAX_BYTES}][filesize<=?{MAX_BYTES}]/"
+        f"b[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]/"
+        f"bv[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]+ba[ext=m4a]/bv*[ext=mp4]"
+    )
+    if youtube:
+        formats = (
+            f"bv[ext=mp4][vcodec^=avc1][filesize<=?{MAX_BYTES}]+ba[ext=m4a]/"
+            f"b[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]/"
+            f"bv[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]+ba[ext=m4a]"
+        )
     return [
         sys.executable, "-m", "yt_dlp",
         "--ignore-config", "--no-cache-dir", "--no-plugin-dirs",
-        "--use-extractors", r"tiktok,vm\.tiktok,instagram",
+        "--use-extractors", "youtube" if youtube else r"tiktok,vm\.tiktok,instagram",
+        *(["--match-filters", "!is_live & duration <=? 181"] if youtube else []),
         "--no-playlist", "--playlist-items", "1",
         "--socket-timeout", "12", "--retries", "1", "--fragment-retries", "1",
         "--max-filesize", str(MAX_INPUT_BYTES),
         "--ffmpeg-location", get_ffmpeg_exe(),
-        # Prefer a ready-to-send MP4 before spending CPU on re-encoding.
-        "-f", (
-            f"b[ext=mp4][filesize<={MAX_BYTES}]/"
-            f"b[ext=mp4][filesize_approx<={MAX_BYTES}][filesize<=?{MAX_BYTES}]/"
-            f"b[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]/"
-            f"bv[ext=mp4][filesize<=?{MAX_INPUT_BYTES}]+ba[ext=m4a]/bv*[ext=mp4]"
-        ),
+        "-f", formats,
         "-S", "vcodec:h264,acodec:aac,res:1080",
         "--merge-output-format", "mp4",
         # Only use a single HTTPS source for direct delivery. Multiple streams
         # have a composite protocol and must be sent as the local merged file.
-        "--print", "after_move:direct-source:%(protocol)s:%(ext)s:%(url)s",
+        *([] if youtube else ["--print", "after_move:direct-source:%(protocol)s:%(ext)s:%(url)s"]),
         "--no-simulate",
         "--no-progress", "--no-warnings", "--no-color",
         "-o", "clip.%(ext)s", "--", link,
@@ -106,7 +116,7 @@ async def download(
             raise MediaError(UNAVAILABLE) from None
 
     env = os.environ.copy()
-    for name in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "API_TOKEN"):
+    for name in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "API_TOKEN", "WEBHOOK_SECRET"):
         env.pop(name, None)
     command = download_command(link)
     try:
@@ -124,7 +134,8 @@ async def download(
 
     path = folder / "clip.mp4"
     if code or not path.is_file() or not path.stat().st_size:
-        service = "Instagram" if "instagram.com/" in link else "TikTok"
+        service = ("YouTube" if link.startswith(SHORTS) else
+                   "Instagram" if "instagram.com/" in link else "TikTok")
         reason, message = _explain(output.lower(), code, service)
         try:
             release = version("yt-dlp")
@@ -139,7 +150,7 @@ async def download(
         if reason in {"no_video", "format", "extractor"}:
             raise NoVideoFormat(message)
         raise MediaError(message)
-    if on_source and path.stat().st_size <= MAX_BYTES:
+    if on_source and not link.startswith(SHORTS) and path.stat().st_size <= MAX_BYTES:
         matches = re.findall(rb"^direct-source:https:mp4:(https://[!-~]+)\r?$", output, re.M)
         if len(matches) == 1:
             on_source(matches[0].decode("ascii"))
@@ -265,6 +276,15 @@ def _explain(data: bytes, code: int, site: str) -> tuple[str, str]:
         return "tls", f"Сервер не смог проверить сертификат {site}. Сообщи владельцу бота."
     if b"http error 429" in data or b"too many requests" in data:
         return "rate_limit", f"{site} ограничил частоту запросов. Попробуй позже."
+    if site == "YouTube":
+        if b"does not pass filter" in data or b"does not pass the filter" in data:
+            return "not_short", "Пришли ссылку на YouTube Shorts длительностью до трёх минут."
+        if any(s in data for s in (b"sign in", b"private video", b"members-only", b"age-restricted")):
+            return "login", "YouTube запросил вход или проверку. Бот не смог получить этот Shorts без авторизации."
+        if b"video unavailable" in data or b"video is not available" in data:
+            return "unavailable", "Этот Shorts недоступен серверу. Проверь, открывается ли он без входа."
+        if b"no supported javascript" in data or b"challenge solving failed" in data:
+            return "runtime", "Загрузчику YouTube требуется обновление. Сообщи владельцу бота."
     if site == "Instagram" and any(phrase in data for phrase in (
         b"available to certain audiences", b"seen by certain audiences",
         b"content isn't available to everyone", b"content is not available to everyone",
