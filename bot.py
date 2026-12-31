@@ -20,8 +20,8 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from album_send import send_album
 from links import extract_link
-from media import MediaError, NoVideoFormat, _ffmpeg_input, _run, download
-from post_download import download_post, is_candidate
+from media import InstagramPageUnavailable, MediaError, NoVideoFormat, _ffmpeg_input, _run, download
+from post_download import download_post, download_public_video, is_candidate
 
 # The total includes active jobs. Only encoding needs exclusive access.
 PARALLEL_LIMIT = 5
@@ -303,6 +303,9 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
 
             try:
                 path = await download(link, folder, on_compress=on_compress)
+            except InstagramPageUnavailable:
+                await job.progress("Проверяю публичный плеер Instagram…")
+                path = await download_public_video(link, folder, on_compress=on_compress)
             except NoVideoFormat:
                 # Some TikTok photo posts are shared as /@author/video/id.
                 # Only probe when the ordinary downloader found no video.

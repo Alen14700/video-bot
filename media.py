@@ -36,6 +36,10 @@ class NoVideoFormat(MediaError):
     """The post may contain photos instead of a downloadable video."""
 
 
+class InstagramPageUnavailable(MediaError):
+    """The regular page was unavailable. The public player may still work."""
+
+
 async def resolve_share(link: str) -> str:
     """Follow Instagram share redirects, checking every target before connecting."""
     async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
@@ -122,6 +126,10 @@ async def download(
             release = "missing"
         # Log only fixed categories. yt-dlp output can contain private links.
         print(f"media site={service} failure={reason} exit={code} yt-dlp={release}", flush=True)
+        # Only retry public page/extractor failures, never an explicit denial,
+        # rate limit, size limit, or an error while preparing an existing file.
+        if service == "Instagram" and reason in {"login_redirect", "empty_media", "extractor", "format"}:
+            raise InstagramPageUnavailable(message)
         if reason in {"no_video", "format", "extractor"}:
             raise NoVideoFormat(message)
         raise MediaError(message)
@@ -167,6 +175,13 @@ async def _duration(path: Path, env: dict[str, str]) -> float:
     if seconds <= 0:
         raise MediaError(ENCODE_FAILED)
     return seconds
+
+
+async def verify_public_video(path: Path) -> None:
+    """Reject malformed, audio-only, and still-image responses before delivery."""
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP") if k in os.environ}
+    async with asyncio.timeout(12):
+        await _duration(path, env)
 
 
 async def _compress(path: Path, env: dict[str, str]) -> None:
@@ -238,17 +253,23 @@ def _explain(data: bytes, code: int, site: str) -> tuple[str, str]:
         return "dependency", "На сервере не установлен компонент загрузчика. Сообщи владельцу бота."
     if b"certificate_verify_failed" in data or b"certificate verify failed" in data:
         return "tls", f"Сервер не смог проверить сертификат {site}. Сообщи владельцу бота."
-    if b"redirected to the login page" in data:
-        return "login_redirect", f"{site} показал страницу входа вместо ролика. Возможно, временно ограничен доступ без аккаунта."
-    if any(s in data for s in (b"http error 429", b"too many requests", b"rate-limit", b"rate limit")):
+    if b"http error 429" in data or b"too many requests" in data:
         return "rate_limit", f"{site} ограничил частоту запросов. Попробуй позже."
     if b"http error 403" in data or b"403 forbidden" in data:
         return "forbidden", f"{site} отказал серверу в доступе к ролику (403). Попробуй позже."
     if b"http error 404" in data or b"http error 410" in data:
         return "not_found", f"{site} не нашёл ролик. Проверь ссылку и доступность публикации."
+    if b"http error 401" in data or b"registered users" in data or b"restricted video" in data:
+        return "login", f"{site} запросил вход. Бот может скачать только видео, доступные без авторизации."
+    # yt-dlp appends a generic "rate-limit" hint to every login redirect,
+    # even when there was no HTTP 429 response.
+    if b"redirected to the login page" in data:
+        return "login_redirect", f"{site} показал страницу входа вместо ролика. Возможно, временно ограничен доступ без аккаунта."
+    if b"rate-limit" in data or b"rate limit" in data:
+        return "rate_limit", f"{site} ограничил частоту запросов. Попробуй позже."
     if b"empty media response" in data:
         return "empty_media", f"{site} не вернул данные ролика. Попробуй другую публичную ссылку."
-    if any(s in data for s in (b"login page", b"login required", b"log in to", b"registered users", b"restricted video", b"http error 401")):
+    if any(s in data for s in (b"login page", b"login required", b"log in to")):
         return "login", f"{site} запросил вход. Бот может скачать только видео, доступные без авторизации."
     if b"no video in this post" in data:
         return "no_video", "В этой публикации загрузчик не нашёл видео."

@@ -108,13 +108,18 @@ def _slide(node: dict) -> tuple[str, list[str]]:
     return ("video" if video else "photo", choices)
 
 
-def parse_instagram(html: str, code: str) -> list[tuple[str, list[str]]] | None:
-    """None means no matching public data. [] denotes a normal, single video."""
+def parse_instagram(
+    html: str, code: str, *, include_single_video: bool = False,
+) -> list[tuple[str, list[str]]] | None:
+    """By default leave standalone videos to the primary downloader."""
     for post in _payloads(html):
         if (post.get("shortcode") or post.get("code")) != code:
             continue
         if post.get("copyright_blocked") or post.get("is_private"):
             raise MediaError(INCOMPLETE)
+        for account in (post.get("owner"), post.get("user")):
+            if isinstance(account, dict) and account.get("is_private"):
+                raise MediaError(INCOMPLETE)
         sidecar = post.get("edge_sidecar_to_children")
         if isinstance(sidecar, dict):
             edges = sidecar.get("edges")
@@ -127,7 +132,9 @@ def parse_instagram(html: str, code: str) -> list[tuple[str, list[str]]] | None:
             nodes = post.get("carousel_media")
             count = post.get("carousel_media_count")
         else:
-            if post.get("is_video") or post.get("media_type") in (2, "2") or post.get("video_url"):
+            if not include_single_video and (
+                post.get("is_video") or post.get("media_type") in (2, "2") or post.get("video_url")
+            ):
                 return []
             return [_slide(post)]
         if (not isinstance(nodes, list) or len(nodes) < 2

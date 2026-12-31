@@ -4,13 +4,17 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+import re
 import ssl
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from instagram_post import instagram_post
-from media import MAX_BYTES, MAX_INPUT_BYTES, SHARE, MediaError, prepare_video, resolve_share
+from instagram_post import instagram_post, parse_instagram
+from media import (
+    MAX_BYTES, MAX_INPUT_BYTES, SHARE, TOO_BIG, MediaError, prepare_video,
+    resolve_share, verify_public_video,
+)
 from photo import prepare_photo
 from tiktok_post import tiktok_post
 
@@ -29,6 +33,14 @@ _TIKTOK_HEADERS = {
 _INVALID = "Не удалось получить файл публикации."
 _MAX_PHOTO = 25_000_000
 _MAX_PAGE = 6_000_000
+_PUBLIC_UNAVAILABLE = (
+    "Instagram не отдал ролик серверу даже через публичный плеер. "
+    "Проверь, открывается ли ссылка без входа, или попробуй позже."
+)
+
+
+class _Oversize(MediaError):
+    """Separate a size limit from an invalid or unavailable file."""
 
 
 def is_candidate(link: str, *, probe_video: bool = False) -> bool:
@@ -89,21 +101,69 @@ async def _file(client, url, cdn, path: Path, kind: str, referer: str):
             if mime.startswith(("text/", "audio/", "application/json")) or response.status_code == 206:
                 raise MediaError(_INVALID)
             length = response.headers.get("content-length", "")
+            identity = response.headers.get("content-encoding", "identity").lower() == "identity"
             if length.isdecimal() and int(length) > limit:
-                raise MediaError(_INVALID)
+                raise _Oversize(TOO_BIG if kind == "video" else _INVALID)
             with path.open("wb") as output:
                 async for chunk in response.aiter_bytes(128 * 1024):
                     size += len(chunk)
                     if size > limit:
-                        raise MediaError(_INVALID)
+                        raise _Oversize(TOO_BIG if kind == "video" else _INVALID)
                     output.write(chunk)
-    if not size:
+    if not size or (identity and length.isdecimal() and int(length) != size):
         raise MediaError(_INVALID)
     if kind == "video":
         with path.open("rb") as source:
             header = source.read(16)
         if header[4:8] != b"ftyp" or header[8:12] in (b"M4A ", b"avif", b"heic"):
             raise MediaError(_INVALID)
+
+
+async def download_public_video(
+    link: str, folder: Path, *, on_compress: Callable[[], Awaitable[None]] | None = None,
+) -> Path:
+    """Check the public Instagram widget once for this exact standalone video."""
+    match = re.fullmatch(r"https://www\.instagram\.com/(?:reels?|p|tv)/([A-Za-z0-9_-]{1,64})/", link)
+    if not match:
+        raise MediaError(_PUBLIC_UNAVAILABLE)
+    code = match[1]
+    widget = f"https://www.instagram.com/p/{code}/embed/"
+    path = folder / "player.mp4"
+    step = "page"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(22, connect=8),
+                                     verify=ssl.create_default_context()) as client:
+            final, html = await _page(client, widget, _IG_PAGES)
+            if urlsplit(final).path.startswith("/accounts/"):
+                raise MediaError(_PUBLIC_UNAVAILABLE)
+            step = "metadata"
+            items = parse_instagram(html, code, include_single_video=True)
+            if not items or len(items) != 1 or items[0][0] != "video":
+                raise MediaError(_PUBLIC_UNAVAILABLE)
+            url = next((u for u in items[0][1] if _allowed(u, _IG_CDN, True)), None)
+            if not url:
+                raise MediaError(_PUBLIC_UNAVAILABLE)
+            step = "file"
+            await _file(client, url, _IG_CDN, path, "video", "https://www.instagram.com/")
+        step = "verify"
+        await verify_public_video(path)
+    except _Oversize:
+        path.unlink(missing_ok=True)
+        raise
+    except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError, MediaError) as error:
+        path.unlink(missing_ok=True)
+        status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else "unavailable"
+        print(f"media site=Instagram source=embed step={step} status={status}", flush=True)
+        if status == 429:
+            raise MediaError("Instagram ограничил частоту запросов. Попробуй позже.") from None
+        if step in {"file", "verify"}:
+            raise MediaError(
+                "Публичный плеер Instagram показал ролик, но получить исправный MP4 не удалось. "
+                "Попробуй позже."
+            ) from None
+        raise MediaError(_PUBLIC_UNAVAILABLE) from None
+    print("media site=Instagram source=embed status=ok", flush=True)
+    return await prepare_video(path, on_compress=on_compress)
 
 
 async def _slide(client, folder, index, kind, urls, cdn, referer, encoder):
