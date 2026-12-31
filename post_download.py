@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from instagram_post import instagram_post, parse_instagram
+from instagram_post import MissingVideoUrl, instagram_post, parse_instagram
 from media import (
     MAX_BYTES, MAX_INPUT_BYTES, SHARE, TOO_BIG, MediaError, prepare_video,
     resolve_share, verify_public_video,
@@ -119,50 +119,128 @@ async def _file(client, url, cdn, path: Path, kind: str, referer: str):
             raise MediaError(_INVALID)
 
 
+class BackupAvailable(MediaError):
+    """Only a public Reel may be submitted to an external service, on request."""
+
+
+def _backup_code(link: str) -> str | None:
+    # Never pass a share token, a private long URL, or tracking parameters.
+    match = re.fullmatch(r"https://www\.instagram\.com/reels?/([A-Za-z0-9_-]{1,28})/", link)
+    return match[1] if match else None
+
+
+async def _widget_urls(client: httpx.AsyncClient, code: str) -> list[str]:
+    widget = f"https://www.instagram.com/p/{code}/embed/"
+    for layout, suffix in (("embed", ""), ("captioned", "captioned/")):
+        final, html = await _page(client, widget + suffix, _IG_PAGES)
+        log = f"media site=Instagram source={layout} step=metadata"
+        if urlsplit(final).path.startswith(("/accounts/", "/challenge/", "/checkpoint/")):
+            print(f"{log} status=login", flush=True)
+            raise MediaError(_PUBLIC_UNAVAILABLE)
+        try:
+            items = parse_instagram(html, code, include_single_video=True)
+        except MissingVideoUrl:
+            print(f"{log} status=poster_only", flush=True)
+            continue
+        except MediaError:
+            print(f"{log} status=restricted_or_mismatch", flush=True)
+            raise MediaError(_PUBLIC_UNAVAILABLE) from None
+        if items is None:
+            if (re.search(r'(?i)<form\b[^>]*\baction=["\'][^"\']*/accounts/login/', html)
+                    or re.fullmatch(r"(?is)(?:\s*<[^>]+>)*\s*log in\s*(?:<[^>]+>\s*)*", html)):
+                print(f"{log} status=login", flush=True)
+                raise MediaError(_PUBLIC_UNAVAILABLE)
+            if "GraphSidecar" in html or '"isSidecar":true' in html:
+                print(f"{log} status=album", flush=True)
+                raise MediaError(_PUBLIC_UNAVAILABLE)
+            print(f"{log} status=no_data", flush=True)
+            continue
+        if len(items) != 1 or items[0][0] != "video":
+            print(f"{log} status=not_single_video", flush=True)
+            raise MediaError(_PUBLIC_UNAVAILABLE)
+        urls = [u for u in items[0][1] if _allowed(u, _IG_CDN, True)]
+        if not urls:
+            print(f"{log} status=invalid_host", flush=True)
+            raise MediaError(_PUBLIC_UNAVAILABLE)
+        print(f"{log} status=ok", flush=True)
+        return urls[:2]
+    return []
+
+
+async def _backup_url(client: httpx.AsyncClient, code: str) -> str:
+    # Called only after the user explicitly selects this particular public Reel.
+    response = await client.head(f"https://d.oginstagram.com/reel/{code}/",
+                                 headers={"User-Agent": "VideoBot/1.0"}, follow_redirects=False)
+    if not response.is_redirect:
+        response.raise_for_status()
+        raise MediaError(_INVALID)
+    url = response.headers.get("location", "")
+    if (len(url) > 16384 or not url.isascii() or "#" in url
+            or any(ord(c) <= 32 or ord(c) == 127 for c in url)
+            or not _allowed(url, _IG_CDN, True)):
+        raise MediaError(_INVALID)
+    client.cookies.clear()
+    return url
+
+
 async def download_public_video(
     link: str, folder: Path, *, on_compress: Callable[[], Awaitable[None]] | None = None,
+    use_backup: bool = False,
 ) -> Path:
-    """Check the public Instagram widget once for this exact standalone video."""
+    """Fetch a verified public MP4. Third-party resolution is always opt-in."""
     match = re.fullmatch(r"https://www\.instagram\.com/(?:reels?|p|tv)/([A-Za-z0-9_-]{1,64})/", link)
-    if not match:
+    backup_code = _backup_code(link)
+    if not match or (use_backup and not backup_code):
         raise MediaError(_PUBLIC_UNAVAILABLE)
-    code = match[1]
-    widget = f"https://www.instagram.com/p/{code}/embed/"
     path = folder / "player.mp4"
+    source = "oginstagram" if use_backup else "embed"
+    log = f"media site=Instagram source={source}"
     step = "page"
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(22, connect=8),
                                      verify=ssl.create_default_context()) as client:
-            final, html = await _page(client, widget, _IG_PAGES)
-            if urlsplit(final).path.startswith("/accounts/"):
+            if use_backup:
+                urls = [await _backup_url(client, backup_code)]
+            else:
+                urls = await _widget_urls(client, match[1])
+            if not urls:
+                if backup_code:
+                    raise BackupAvailable(_PUBLIC_UNAVAILABLE)
                 raise MediaError(_PUBLIC_UNAVAILABLE)
-            step = "metadata"
-            items = parse_instagram(html, code, include_single_video=True)
-            if not items or len(items) != 1 or items[0][0] != "video":
-                raise MediaError(_PUBLIC_UNAVAILABLE)
-            url = next((u for u in items[0][1] if _allowed(u, _IG_CDN, True)), None)
-            if not url:
-                raise MediaError(_PUBLIC_UNAVAILABLE)
-            step = "file"
-            await _file(client, url, _IG_CDN, path, "video", "https://www.instagram.com/")
-        step = "verify"
-        await verify_public_video(path)
-    except _Oversize:
+            for index, url in enumerate(urls):
+                try:
+                    step = "file"
+                    await _file(client, url, _IG_CDN, path, "video", "https://www.instagram.com/")
+                    step = "verify"
+                    await verify_public_video(path)
+                    break
+                except _Oversize:
+                    raise
+                except (MediaError, httpx.TransportError, TimeoutError, httpx.HTTPStatusError) as err:
+                    path.unlink(missing_ok=True)
+                    if isinstance(err, httpx.HTTPStatusError) and err.response.status_code < 500:
+                        raise
+                    if index + 1 == len(urls):
+                        raise
+                    print(f"{log} step={step} status=try_variant", flush=True)
+    except (_Oversize, BackupAvailable):
         path.unlink(missing_ok=True)
         raise
     except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError, MediaError) as error:
         path.unlink(missing_ok=True)
-        status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else "unavailable"
-        print(f"media site=Instagram source=embed step={step} status={status}", flush=True)
+        status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else type(error).__name__
+        print(f"{log} step={step} status={status}", flush=True)
         if status == 429:
-            raise MediaError("Instagram ограничил частоту запросов. Попробуй позже.") from None
+            raise MediaError("Сервис ограничил частоту запросов. Попробуй позже.") from None
+        if use_backup:
+            raise MediaError("OGInstagram не смог предоставить доступное видео. Попробуй позже.") from None
         if step in {"file", "verify"}:
             raise MediaError(
                 "Публичный плеер Instagram показал ролик, но получить исправный MP4 не удалось. "
                 "Попробуй позже."
             ) from None
         raise MediaError(_PUBLIC_UNAVAILABLE) from None
-    print("media site=Instagram source=embed status=ok", flush=True)
+    print(f"{log} status=ok", flush=True)
     return await prepare_video(path, on_compress=on_compress)
 
 

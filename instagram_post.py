@@ -21,6 +21,10 @@ _DATA = re.compile(r'"(contextJSON|shortcode_media|xdt_shortcode_media|if_not_ga
 _DECODER = json.JSONDecoder()
 
 
+class MissingVideoUrl(MediaError):
+    """A matching video was identified, but the widget supplied only a poster."""
+
+
 class _PhotoEmbed(HTMLParser):
     """A single-photo embed can have contextJSON:null and no structured media."""
 
@@ -70,7 +74,11 @@ def _payloads(html: str):
                 context = obj.get("context") or {}
                 if context.get("copyright_blocked") or context.get("is_private"):
                     raise MediaError(INCOMPLETE)
-                obj = obj["gql_data"]["shortcode_media"]
+                data = obj["gql_data"]
+                obj = data.get("shortcode_media") or data.get("xdt_shortcode_media")
+                if (isinstance(obj, dict) and not obj.get("shortcode") and not obj.get("code")
+                        and context.get("shortcode")):
+                    obj = {**obj, "shortcode": context["shortcode"]}
             if isinstance(obj, dict):
                 yield obj
         except (KeyError, AttributeError, ValueError, TypeError, RecursionError):
@@ -104,6 +112,8 @@ def _slide(node: dict) -> tuple[str, list[str]]:
                 *_variants(node.get("display_resources"), "src")]
     choices = list(dict.fromkeys(u for u in urls if isinstance(u, str) and u.startswith("https://")))
     if not choices:
+        if video:
+            raise MissingVideoUrl(INCOMPLETE)
         raise MediaError(INCOMPLETE)
     return ("video" if video else "photo", choices)
 
@@ -112,8 +122,10 @@ def parse_instagram(
     html: str, code: str, *, include_single_video: bool = False,
 ) -> list[tuple[str, list[str]]] | None:
     """By default leave standalone videos to the primary downloader."""
+    other_post = False
     for post in _payloads(html):
         if (post.get("shortcode") or post.get("code")) != code:
+            other_post |= bool(post.get("shortcode") or post.get("code"))
             continue
         if post.get("copyright_blocked") or post.get("is_private"):
             raise MediaError(INCOMPLETE)
@@ -141,6 +153,8 @@ def parse_instagram(
                 or (count is not None and str(count) != str(len(nodes)))):
             raise MediaError(INCOMPLETE)
         return [_slide(node) for node in nodes]
+    if include_single_video and other_post:
+        raise MediaError(INCOMPLETE)
     if "GraphImage" in html and "EmbeddedMediaImage" in html:
         photo = _PhotoEmbed(code)
         photo.feed(html)

@@ -21,11 +21,19 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 from album_send import send_album
 from links import extract_link
 from media import InstagramPageUnavailable, MediaError, NoVideoFormat, _ffmpeg_input, _run, download
-from post_download import download_post, download_public_video, is_candidate
+from post_download import BackupAvailable, download_post, download_public_video, is_candidate
 
 # The total includes active jobs. Only encoding needs exclusive access.
 PARALLEL_LIMIT = 5
 QUEUE_LIMIT = 100
+BACKUP_TTL = 15 * 60
+
+
+def release() -> str:
+    commit = os.getenv("RENDER_GIT_COMMIT", "").strip()
+    revision = " · " + commit[:7] if re.fullmatch("[a-fA-F0-9]{7,64}", commit) else ""
+    return "Reels 2" + revision
+
 
 HELP = (
     "Пришли ссылку на открытое фото, видео или карусель из TikTok или Instagram. "
@@ -39,6 +47,7 @@ HELP = (
     "Проверить свои загрузки — /queue.\n\n"
     "Принимаю ролики до 200 МБ. "
     "Если видео больше 49 МБ, сожму его и пришлю одним файлом.\n\n"
+    "Версия бота — /version.\n"
     "Скачивай только материалы, на использование которых у тебя есть разрешение."
 )
 
@@ -48,6 +57,8 @@ class Job:
     message: Message
     link: str
     initial_queue_position: int  # Zero means the job received a slot immediately.
+    backups: dict[tuple[int, int], tuple[float, str]] = field(default_factory=dict)
+    use_backup: bool = False
     album_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     accepted: float = field(default_factory=time.monotonic)
     notified: asyncio.Event = field(default_factory=asyncio.Event)
@@ -59,7 +70,23 @@ class Job:
 
     @property
     def start_notice(self) -> str:
+        if self.use_backup:
+            return "Проверяю ссылку через OGInstagram…"
         return "Проверяю публикацию…" if is_candidate(self.link) else "Скачиваю видео…"
+
+    def offer_backup(self) -> str:
+        # The webhook accepts message updates only. Telegram makes the command
+        # tappable without a callback webhook or new Render settings.
+        key = (self.message.chat_id, self.message.message_id)
+        if len(self.backups) >= 500:
+            self.backups.pop(next(iter(self.backups)))
+        self.backups[key] = (time.monotonic() + BACKUP_TTL, self.link)
+        return (
+            "Публичный плеер Instagram не дал ссылку на видео.\n\n"
+            "Если ролик доступен без входа, его можно запросить через OGInstagram. "
+            "Сервис получит только код ролика.\n\n"
+            f"Нажми /backup_{key[1]} в течение 15 минут."
+        )
 
     async def progress(self, text: str) -> None:
         if self.status:
@@ -112,10 +139,31 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     jobs = context.bot_data["jobs"]
     text = message.text or message.caption or ""
     cmd = text.strip().lower()
+    if cmd == "/version" or (cmd.startswith("/version@") and cmd == f"/version@{context.bot.username.lower()}"):
+        await message.reply_text(release())
+        return
     if cmd == "/queue" or (cmd.startswith("/queue@") and cmd == f"/queue@{context.bot.username.lower()}"):
         await message.reply_text(queue_status(jobs, message.chat_id))
         return
-    link = extract_link(text)
+    backups = context.bot_data["backups"]
+    now = time.monotonic()
+    for key, (expires, _) in tuple(backups.items()):
+        if expires <= now:
+            del backups[key]
+    request = re.fullmatch(r"/backup_([0-9]{1,12})(?:@([a-z0-9_]+))?", cmd)
+    if request:
+        if not message.text or message.forward_origin:
+            await message.reply_text("Нажми на команду в ответе бота в этом чате.")
+            return
+        if request[2] and request[2] != context.bot.username.lower():
+            return
+        key = (message.chat_id, int(request[1]))
+        if key not in backups:
+            await message.reply_text("Эта команда уже не действует. Отправь ссылку на Reels ещё раз.")
+            return
+        link = backups[key][1]
+    else:
+        link = extract_link(text)
     if not link:
         await message.reply_text(HELP)
         return
@@ -125,7 +173,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if any(j.message.chat_id == message.chat_id and j.message.message_id == message.message_id
            for j in jobs):
         return
-    job = Job(message, link, max(0, len(jobs) + 1 - PARALLEL_LIMIT))
+    job = Job(message, link, max(0, len(jobs) + 1 - PARALLEL_LIMIT),
+              backups=backups, use_backup=bool(request))
     if len(jobs) >= QUEUE_LIMIT:
         await message.reply_text(
             f"Очередь заполнена. Уже принято {QUEUE_LIMIT} ссылок. "
@@ -134,6 +183,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if request:
+        del backups[key]
     # Parts of two long albums must not alternate in the same chat.
     for previous in jobs:
         if previous.message.chat_id == message.chat_id:
@@ -180,6 +231,8 @@ async def worker(job: Job, jobs: list[Job], encoder: asyncio.Lock) -> None:
 async def run_job(job: Job, encoder: asyncio.Lock) -> None:
     try:
         await process_video(job, encoder)
+    except BackupAvailable:
+        await job.fail(job.offer_backup())
     except MediaError as error:
         await job.fail(str(error))
     except TimeoutError:
@@ -302,9 +355,15 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
                 await job.progress("Сжимаю видео для Telegram… Это может занять несколько минут.")
 
             try:
-                path = await download(link, folder, on_compress=on_compress)
+                if job.use_backup:
+                    path = await download_public_video(
+                        link, folder, on_compress=on_compress, use_backup=True,
+                    )
+                else:
+                    path = await download(link, folder, on_compress=on_compress)
             except InstagramPageUnavailable:
                 await job.progress("Проверяю публичный плеер Instagram…")
+                job.link = link  # keep the resolved Reel, never the original share code
                 path = await download_public_video(link, folder, on_compress=on_compress)
             except NoVideoFormat:
                 # Some TikTok photo posts are shared as /@author/video/id.
@@ -348,7 +407,8 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 def build_app(token: str, allowed: set[int]) -> Application:
     app = Application.builder().token(token).concurrent_updates(8).post_init(ready).build()
-    app.bot_data.update(jobs=[], encoder=asyncio.Lock(), allowed=allowed)
+    app.bot_data.update(jobs=[], encoder=asyncio.Lock(), allowed=allowed, backups={})
+    print(f"video_bot release={release()}", flush=True)
     private = filters.ChatType.PRIVATE
     app.add_handler(CommandHandler("id", show_id, filters=private))
     app.add_handler(MessageHandler(private, handle))
