@@ -10,7 +10,6 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from instagram_post import instagram_post
-from instagram_story import instagram_story
 from media import MAX_BYTES, MAX_INPUT_BYTES, SHARE, MediaError, prepare_video, resolve_share
 from photo import prepare_photo
 from tiktok_post import tiktok_post
@@ -35,7 +34,7 @@ _MAX_PAGE = 6_000_000
 def is_candidate(link: str, *, probe_video: bool = False) -> bool:
     url = urlsplit(link)
     if url.hostname in _IG_PAGES:
-        return url.path.startswith(("/p/", "/share/", "/stories/"))
+        return url.path.startswith(("/p/", "/share/"))
     return url.hostname in _TT_PAGES and (
         probe_video or not (url.path.startswith("/@") and "/video/" in url.path)
     )
@@ -69,10 +68,10 @@ async def _get(client, url, domains, *, media=False, headers=None):
     raise MediaError(_INVALID)
 
 
-async def _page(client: httpx.AsyncClient, url: str, domains: tuple[str, ...], *, headers=None) -> tuple[str, str]:
+async def _page(client: httpx.AsyncClient, url: str, domains: tuple[str, ...]) -> tuple[str, str]:
     data = bytearray()
     async with asyncio.timeout(16):
-        async with _get(client, url, domains, headers=headers) as response:
+        async with _get(client, url, domains) as response:
             async for chunk in response.aiter_bytes(65536):
                 if len(data) + len(chunk) > _MAX_PAGE:
                     raise MediaError(_INVALID)
@@ -153,22 +152,17 @@ async def download_post(
     headers = {} if instagram else _TIKTOK_HEADERS
     async with httpx.AsyncClient(timeout=httpx.Timeout(22, connect=8), headers=headers,
                                  verify=ssl.create_default_context()) as client:
-        async def get_page(url, *, headers=None):
-            return await _page(client, url, pages, headers=headers)
+        async def get_page(url):
+            return await _page(client, url, pages)
 
-        if instagram and urlsplit(link).path.startswith("/stories/"):
-            await progress("Проверяю доступность сторис…")
-            slides = [await instagram_story(link, get_page)]
-        elif instagram:
+        if instagram:
             slides = await instagram_post(link, get_page, carousel_hint=carousel_hint)
         else:
             slides = await tiktok_post(link, get_page, probe_video=probe_video)
         if not slides:
             return link, []
-        if len(slides) == 1:
-            await progress("Скачиваю фото…" if slides[0][0] == "photo" else "Скачиваю видео…")
-        else:
-            await progress(f"Скачиваю публикацию. Фото и видео — {len(slides)}.")
+        await progress("Скачиваю фото…" if len(slides) == 1 and slides[0][0] == "photo"
+                       else f"Скачиваю публикацию. Фото и видео — {len(slides)}.")
         # A post uses a single queue slot and a single in-flight download.
         # Stage the full post before sending any part to avoid missing slides.
         files = []

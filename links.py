@@ -13,8 +13,7 @@ _TIKTOK = re.compile(r"/(?:@[\w.-]{1,64}|share)/(?:video|photo)/[0-9]{1,20}", re
 _INSTAGRAM = re.compile(
     r"/(?:(?!share/)\w[\w.]{0,29}/)?(p|reels?|tv)/([\w-]{1,64})", re.ASCII
 )
-_SHARE = re.compile(r"/share/(?:(?:reel|p|story)/)?[\w-]{1,64}", re.ASCII)
-_STORY = re.compile(r"/stories/([a-zA-Z0-9_][a-zA-Z0-9_.]{0,29})/([1-9][0-9]{0,19})")
+_SHARE = re.compile(r"/share/(?:(?:reel|p)/)?[\w-]{1,64}", re.ASCII)
 
 
 def extract_link(text: str) -> str | None:
@@ -36,12 +35,6 @@ def extract_link(text: str) -> str | None:
             if re.fullmatch(r"/\w{1,64}", path, re.ASCII):
                 return f"https://{host}{path}/"
         elif host in {"instagram.com", "www.instagram.com", "m.instagram.com"}:
-            match_story = _STORY.fullmatch(path)
-            if match_story:
-                name, story_id = match_story.groups()
-                if not name.endswith(".") and name.lower() != "highlights":
-                    return f"https://www.instagram.com/stories/{name}/{story_id}/"
-                continue
             if _SHARE.fullmatch(path):
                 # These codes are redirects, not post identifiers.
                 return f"https://www.instagram.com{path}/"
