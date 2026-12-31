@@ -13,7 +13,7 @@ import httpx
 
 from instagram_post import MissingVideoUrl, instagram_post, parse_instagram
 from media import (
-    MAX_BYTES, MAX_INPUT_BYTES, SHARE, TOO_BIG, MediaError, prepare_video,
+    MAX_BYTES, MAX_INPUT_BYTES, SAVE_HINT, SHARE, TOO_BIG, MediaError, prepare_video,
     resolve_share, verify_public_video,
 )
 from photo import prepare_photo
@@ -187,8 +187,41 @@ async def _widget_urls(client: httpx.AsyncClient, code: str) -> list[str]:
     return []
 
 
+_FX_ROOT = "https://ig.mynameistito.com"
+_FX_AGENT = "VideoBot/3.0 (Open Graph metadata)"
+_FX_FIELDS = ("og:video:secure_url", "og:video", "og:video:url", "twitter:player:stream")
+
+
+class _FxError(MediaError):
+    """Fixed user-safe reason and a log label without external URLs."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        messages = {
+            "poster_only": (
+                "FxInstagram получил только обложку. Само видео недоступно боту. " + SAVE_HINT
+            ),
+            "mismatch": "FxInstagram вернул данные другой публикации. Я остановил загрузку.",
+            "unsafe_url": "FxInstagram вернул неподходящий адрес файла. Я остановил загрузку.",
+            "missing_video": "FxInstagram не нашёл видео в этой публикации. " + SAVE_HINT,
+            "bad_page": "FxInstagram не вернул данные публикации в ожидаемом формате.",
+        }
+        super().__init__(messages[reason])
+
+
+def _fx_media_url(url: str) -> bool:
+    # The file will still undergo MP4 and FFmpeg checks. Telegram's URL
+    # delivery restrictions apply later, separately from local downloading.
+    if (not url or len(url) > 16384 or not url.isascii() or "#" in url
+            or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url)
+            or not _allowed(url, _IG_CDN, True)):
+        return False
+    parsed = urlsplit(url)
+    return bool(parsed.path.strip("/") and re.fullmatch(r"[a-zA-Z0-9.-]+", parsed.netloc))
+
+
 class _FxPage(HTMLParser):
-    """Read only Open Graph metadata. Do not execute scripts or follow links."""
+    """Read public metadata without executing scripts or following page links."""
 
     def __init__(self):
         super().__init__()
@@ -197,41 +230,81 @@ class _FxPage(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag == "meta":
             values = dict(attrs)
-            prop = (values.get("property") or "").lower()
-            if prop in {"og:url", "og:video", "og:video:secure_url", "og:video:type"}:
-                self.tags.setdefault(prop, values.get("content") or "")
+            prop = (values.get("property") or values.get("name") or "").lower()
+            if prop in (*_FX_FIELDS, "og:url", "og:video:type", "og:image",
+                        "twitter:player:stream:content_type") and values.get("content"):
+                self.tags.setdefault(prop, values["content"].strip())
+
+
+async def _fx_direct(client: httpx.AsyncClient, code: str, poster: bool) -> str:
+    """Resolve only the documented direct route for this exact public Reel."""
+    video = f"{_FX_ROOT}/videos/{code}/0"
+    image = f"{_FX_ROOT}/images/{code}/0"
+    target = f"{_FX_ROOT}/reel/{code}/?direct=1"
+    async with asyncio.timeout(16):
+        for method in ("GET", "HEAD"):
+            async with client.stream(method, target, headers={"User-Agent": _FX_AGENT},
+                                     follow_redirects=False) as response:
+                if not response.is_redirect:
+                    response.raise_for_status()
+                    raise _FxError("poster_only" if poster else "missing_video")
+                location = response.headers.get("location", "")
+                if not location or "\\" in location:
+                    raise _FxError("unsafe_url")
+                destination = urljoin(target, location)
+            client.cookies.clear()
+            if destination == image:
+                raise _FxError("poster_only")
+            if method == "GET" and destination == video:
+                target = video
+                continue
+            if not _fx_media_url(destination):
+                raise _FxError("unsafe_url")
+            print("media site=Instagram source=fxinstagram step=direct status=ok", flush=True)
+            return destination
+    raise _FxError("missing_video")
 
 
 async def _backup_url(client: httpx.AsyncClient, code: str) -> str:
     # Only the public shortcode is sent once the user taps the backup command.
-    headers = {"User-Agent": "VideoBot/3.0 (Open Graph metadata)", "Accept": "text/html"}
+    headers = {"User-Agent": _FX_AGENT, "Accept": "text/html"}
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,28}", code):
+        raise _FxError("mismatch")
     page = _FxPage()
     async with asyncio.timeout(18):
-        async with client.stream("GET", f"https://ig.mynameistito.com/reel/{code}/",
+        async with client.stream("GET", f"{_FX_ROOT}/reel/{code}/",
                                  headers=headers, follow_redirects=False) as response:
             response.raise_for_status()
             if not response.headers.get("content-type", "").lower().startswith("text/html"):
-                raise MediaError(_INVALID)
+                raise _FxError("bad_page")
             raw = bytearray()
             async for chunk in response.aiter_bytes(32768):
                 if len(raw) + len(chunk) > 512_000:
-                    raise MediaError(_INVALID)
+                    raise _FxError("bad_page")
                 raw.extend(chunk)
     client.cookies.clear()
     page.feed(raw.decode("utf-8", errors="replace"))
     page.close()
-    original = page.tags.get("og:url", "")
+    original = re.split(r"[?#]", page.tags.get("og:url", ""), maxsplit=1)[0]
     match = re.fullmatch(
         r"https://(?:www\.)?instagram\.com/(?:[\w.]{1,30}/)?(?:reels?|p)/([\w-]{1,28})/?",
         original, re.ASCII,
     )
-    if not match or match[1] != code or page.tags.get("og:video:type", "").lower() != "video/mp4":
-        raise MediaError(_INVALID)
-    for field in ("og:video:secure_url", "og:video"):
+    if not match or match[1] != code:
+        raise _FxError("mismatch" if original else "bad_page")
+    invalid = False
+    for field in _FX_FIELDS:
         url = page.tags.get(field, "")
-        if direct_video_url(original, url):
+        if not url:
+            continue
+        type_field = "twitter:player:stream:content_type" if field.startswith("twitter:") else "og:video:type"
+        mime = page.tags.get(type_field, "").partition(";")[0].strip().lower()
+        if _fx_media_url(url) and mime in ("", "video/mp4", "application/octet-stream"):
             return url
-    raise MediaError(_INVALID)
+        invalid = True
+    if invalid:
+        raise _FxError("unsafe_url")
+    return await _fx_direct(client, code, bool(page.tags.get("og:image")))
 
 
 async def download_public_video(
@@ -278,6 +351,9 @@ async def download_public_video(
     except (_Oversize, BackupAvailable):
         path.unlink(missing_ok=True)
         raise
+    except _FxError as error:
+        print(f"{log} step={step} status={error.reason}", flush=True)
+        raise
     except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError, MediaError) as error:
         path.unlink(missing_ok=True)
         status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else type(error).__name__
@@ -285,6 +361,9 @@ async def download_public_video(
         if status == 429:
             raise MediaError("Сервис ограничил частоту запросов. Попробуй позже.") from None
         if use_backup:
+            if isinstance(error, httpx.NetworkError):
+                reason = "FxInstagram" if step == "page" else "сервером Instagram"
+                raise MediaError(f"Не удалось установить соединение с {reason}. Попробуй позже.") from None
             reason = {
                 "page": "FxInstagram не вернул ссылку на этот ролик.",
                 "file": "FxInstagram нашёл ролик, но сервер Instagram не отдал файл.",

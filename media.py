@@ -26,6 +26,7 @@ UNAVAILABLE = (
 )
 TOO_BIG = "Исходный ролик больше 200 МБ. Пришли ссылку на видео поменьше."
 ENCODE_FAILED = "Не удалось сжать видео целиком для Telegram. Попробуй другой ролик."
+SAVE_HINT = "Если ролик открывается в Instagram, проверь, есть ли в меню «Поделиться» пункт «Скачать»."
 
 
 class MediaError(Exception):
@@ -264,6 +265,15 @@ def _explain(data: bytes, code: int, site: str) -> tuple[str, str]:
         return "tls", f"Сервер не смог проверить сертификат {site}. Сообщи владельцу бота."
     if b"http error 429" in data or b"too many requests" in data:
         return "rate_limit", f"{site} ограничил частоту запросов. Попробуй позже."
+    if site == "Instagram" and any(phrase in data for phrase in (
+        b"available to certain audiences", b"seen by certain audiences",
+        b"content isn't available to everyone", b"content is not available to everyone",
+        "content isn’t available to everyone".encode(),
+    )):
+        return "audience_restricted", (
+            "Instagram ограничил аудиторию этого ролика. Бот не может получить видео без входа. "
+            + SAVE_HINT
+        )
     if b"http error 403" in data or b"403 forbidden" in data:
         return "forbidden", f"{site} отказал серверу в доступе к ролику (403). Попробуй позже."
     if b"http error 404" in data or b"http error 410" in data:

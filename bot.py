@@ -38,7 +38,7 @@ VideoCache = dict[tuple[int, str], tuple[float, str, str | None]]
 def release() -> str:
     commit = os.getenv("RENDER_GIT_COMMIT", "").strip()
     revision = " · " + commit[:7] if re.fullmatch("[a-fA-F0-9]{7,64}", commit) else ""
-    return "Reels 3" + revision
+    return "Reels 3.1" + revision
 
 
 HELP = (
