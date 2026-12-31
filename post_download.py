@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import re
 import ssl
@@ -12,6 +13,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from instagram_post import MissingVideoUrl, instagram_post, parse_instagram
+from links import extract_link
 from media import (
     MAX_BYTES, MAX_INPUT_BYTES, SAVE_HINT, SHARE, TOO_BIG, MediaError, prepare_video,
     resolve_share, verify_public_video,
@@ -73,6 +75,8 @@ def direct_video_url(link: str, url: str) -> bool:
     host = urlsplit(link).hostname
     if host in _IG_PAGES:
         domains = _IG_CDN
+    elif host == "www.pinterest.com":
+        domains = ("pinimg.com",)
     elif host in _TT_PAGES:
         domains = tuple(d for d in _TT_CDN if d != "tiktok.com")
     else:
@@ -383,6 +387,62 @@ async def download_public_video(
     print(f"{log} status=ok", flush=True)
     if on_source and path.stat().st_size <= MAX_BYTES:
         on_source(url)
+    return await prepare_video(path, on_compress=on_compress)
+
+
+def _pin_urls(html: str, link: str) -> list[str]:
+    """Read a pin's own structured video data, never recommended pins or covers."""
+    for script in re.finditer(
+        r"""<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script\s*>""",
+        html, re.I | re.S,
+    ):
+        try:
+            obj = json.loads(script[1])
+        except (ValueError, RecursionError):
+            continue
+        for item in obj if isinstance(obj, list) else [obj]:
+            if not isinstance(item, dict) or item.get("@type") != "VideoObject":
+                continue
+            original, url = item.get("@id"), item.get("contentUrl")
+            if not (isinstance(original, str) and original.startswith("https://")
+                    and extract_link(original) == link and isinstance(url, str)):
+                continue
+            if direct_video_url(link, url):
+                return [url]
+            # A pin can list an HLS playlist in its JSON-LD and a progressive
+            # MP4 in the page data. Only accept a published URL for the same
+            # media identifier, never a thumbnail or a recommended pin.
+            if not _allowed(url, ("pinimg.com",), True):
+                continue
+            video = re.search(r"/([0-9a-f]{32})\.m3u8$", urlsplit(url).path)
+            if video:
+                for field in re.finditer(r'"url"\s*:\s*("https://[^"]{1,4096}\.mp4(?:\?[^"]{0,2048})?")', html):
+                    try:
+                        candidate = json.loads(field[1])
+                    except ValueError:
+                        continue
+                    if (direct_video_url(link, candidate)
+                            and re.search(r"/" + video[1] + r"(?:_\d{2,4}w)?\.mp4$", urlsplit(candidate).path)):
+                        return [candidate]
+    return []
+
+
+async def download_pin(link: str, folder: Path, *, on_compress, on_source) -> Path:
+    """Fallback when a native Pinterest extractor reports no usable format."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(22, connect=8),
+                                     verify=ssl.create_default_context()) as client:
+            _, html = await _page(client, link, ("www.pinterest.com", "pinterest.com"))
+            urls = _pin_urls(html, link)
+            if not urls:
+                raise MediaError("В этом пине не нашлось доступного видео. Пришли ссылку на видеопин.")
+            path = folder / "pin.mp4"
+            await _file(client, urls[0], ("pinimg.com",), path, "video", "https://www.pinterest.com/")
+            await verify_public_video(path)
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, TimeoutError):
+        raise MediaError("Не удалось получить видео с Pinterest. Проверь, доступен ли пин без входа.") from None
+    if path.stat().st_size <= MAX_BYTES:
+        on_source(urls[0])
     return await prepare_video(path, on_compress=on_compress)
 
 

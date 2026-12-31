@@ -19,10 +19,10 @@ from telegram.error import BadRequest, InvalidToken, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from album_send import send_album
-from links import extract_link
-from media import InstagramPageUnavailable, MediaError, NoVideoFormat, _ffmpeg_input, _run, download
+from links import PIN, PIN_SHORT, extract_link
+from media import InstagramPageUnavailable, MediaError, NoVideoFormat, _ffmpeg_input, _run, download, resolve_pin
 from post_download import (
-    BackupAvailable, direct_video_url, download_post, download_public_video, is_candidate,
+    BackupAvailable, direct_video_url, download_pin, download_post, download_public_video, is_candidate,
 )
 
 # The total includes active jobs. Only encoding needs exclusive access.
@@ -38,11 +38,11 @@ VideoCache = dict[tuple[int, str], tuple[float, str, str | None]]
 def release() -> str:
     commit = os.getenv("RENDER_GIT_COMMIT", "").strip()
     revision = " · " + commit[:7] if re.fullmatch("[a-fA-F0-9]{7,64}", commit) else ""
-    return "VideoBot 4.0 · Shorts" + revision
+    return "VideoBot 4.1 · Pinterest" + revision
 
 
 HELP = (
-    "Пришли ссылку на YouTube Shorts или открытое фото, видео или карусель из TikTok или Instagram. "
+    "Пришли ссылку на YouTube Shorts, видеопин Pinterest или открытое фото, видео или карусель из TikTok или Instagram. "
     "Фото и видео из поста пришлю вместе и в исходном порядке. "
     "Если их больше 10, разобью на несколько альбомов.\n\n"
     "В приложении выбери «Поделиться» → «Копировать ссылку». "
@@ -332,6 +332,7 @@ def remember_video(job: Job, sent: Message, caption: str | None) -> None:
     if not sent.video or not re.fullmatch(
         r"https://www\.(?:instagram\.com/(?:reels?|tv)/[\w-]{1,28}/"
         r"|youtube\.com/shorts/[A-Za-z0-9_-]{11}"
+        r"|pinterest\.com/pin/[0-9]{1,24}/"
         r"|tiktok\.com/@[\w.-]{1,64}/video/\d{1,20})", job.link, re.ASCII
     ):
         return
@@ -377,6 +378,9 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
         await job.progress(job.start_notice)
     mark("status")
 
+    if link.startswith(PIN_SHORT):
+        link = job.link = await resolve_pin(link)
+        mark("pin_redirect")
     if await reuse_video(job):
         mark("send_video")
         print(f"video_timing delivery=file_id send_video={timings['send_video']:.1f}s "
@@ -428,17 +432,19 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
                     link, folder, on_compress=on_compress, on_source=on_source,
                 )
             except NoVideoFormat:
-                # Some TikTok photo posts are shared as /@author/video/id.
-                # Only probe when the ordinary downloader found no video.
-                if checked_post or not is_candidate(link, probe_video=True):
-                    raise
-                source, files = await download_post(
-                    link, folder, encoder, job.progress, probe_video=True,
-                )
-                if not files:
-                    raise
-                await send_post(source, files)
-                return
+                if link.startswith(PIN):
+                    path = await download_pin(link, folder, on_compress=on_compress, on_source=on_source)
+                else:
+                    # Some TikTok photo posts are shared as /@author/video/id.
+                    if checked_post or not is_candidate(link, probe_video=True):
+                        raise
+                    source, files = await download_post(
+                        link, folder, encoder, job.progress, probe_video=True,
+                    )
+                    if not files:
+                        raise
+                    await send_post(source, files)
+                    return
         if "download" in timings:
             mark("compression")
             await job.progress("Видео сжато. Отправляю в Telegram…")

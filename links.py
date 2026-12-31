@@ -3,10 +3,16 @@
 import re
 
 
+_PIN_HOST = (
+    r"(?:(?:www|m|[a-z]{2})\.)?pinterest\.(?:com|fr|de|ch|jp|cl|ca|it|co\.uk|nz|ru|com\.au"
+    r"|at|pt|co\.kr|es|com\.mx|dk|ph|th|com\.uy|co|nl|info|kr|ie|vn|com\.vn|ec|mx|in"
+    r"|pe|co\.at|hu|co\.in|co\.nz|id|com\.ec|com\.py|tw|be|uk|com\.bo|com\.pe|com\.br)"
+)
 _LINK = re.compile(
     r"(?<![\w./:@=+%-])(?:https://)?"
     r"((?:(?:www|m|vm|vt)\.)?(?:tiktok|instagram)\.com"
-    r"|(?:(?:www|m)\.)?youtube\.com|(?:www\.)?youtu\.be)"
+    r"|(?:(?:www|m)\.)?youtube\.com|(?:www\.)?youtu\.be"
+    rf"|pin\.it|{_PIN_HOST})"
     r"""(/[^\s<>"«»]+)""",
     re.IGNORECASE,
 )
@@ -16,6 +22,8 @@ _INSTAGRAM = re.compile(
 )
 _SHARE = re.compile(r"/share/(?:(?:reel|p)/)?[\w-]{1,64}", re.ASCII)
 SHORTS = "https://www.youtube.com/shorts/"
+PIN = "https://www.pinterest.com/pin/"
+PIN_SHORT = "https://pin.it/"
 
 
 def extract_link(text: str) -> str | None:
@@ -28,7 +36,14 @@ def extract_link(text: str) -> str | None:
             continue
         path = path.rstrip(".,!;:)]}…'”").removesuffix("/")
 
-        if host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtu.be"}:
+        if host == "pin.it":
+            if re.fullmatch(r"/[a-zA-Z0-9_-]{1,64}", path):
+                return PIN_SHORT + path[1:]
+        elif re.fullmatch(_PIN_HOST, host, re.ASCII):
+            pin = re.fullmatch(r"/pin/(?:[^/\\]{1,512}--)?([0-9]{1,24})(?:/sent)?", path)
+            if pin:
+                return PIN + pin[1] + "/"
+        elif host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtu.be"}:
             prefix = "/" if host.endswith("youtu.be") else "/shorts/"
             short = re.fullmatch(prefix + r"([A-Za-z0-9_-]{11})", path)
             if short:

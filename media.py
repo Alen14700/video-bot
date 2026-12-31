@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from imageio_ffmpeg import get_ffmpeg_exe
 
-from links import SHORTS, extract_link
+from links import PIN, PIN_SHORT, SHORTS, extract_link
 
 MAX_BYTES = 49_000_000
 MAX_INPUT_BYTES = 200_000_000
@@ -68,8 +68,40 @@ async def resolve_share(link: str) -> str:
     raise MediaError("Открой ролик в браузере и пришли прямую ссылку из адресной строки.")
 
 
+async def resolve_pin(link: str) -> str:
+    """Resolve a short share URL without following arbitrary user-provided hosts."""
+    failure = "Не удалось открыть короткую ссылку Pinterest. Пришли прямую ссылку на видеопин."
+    try:
+        async with asyncio.timeout(18), httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+            for _ in range(5):
+                origin = urlsplit(link)
+                if origin.scheme != "https" or "\\" in link or not (
+                    (origin.netloc == "pin.it" and re.fullmatch(r"/[\w-]{1,64}/?", origin.path, re.ASCII))
+                    or (origin.netloc == "api.pinterest.com"
+                        and re.fullmatch(r"/url_shortener/[\w-]{1,128}/redirect/?", origin.path, re.ASCII))
+                ):
+                    break
+                async with client.stream("GET", link) as response:
+                    if response.status_code == 429:
+                        raise MediaError("Pinterest ограничил частоту запросов. Попробуй позже.")
+                    location = response.headers.get("location")
+                    if not response.is_redirect or not location:
+                        break
+                link = urljoin(link, location)
+                dest = urlsplit(link)
+                if dest.scheme != "https" or "\\" in link or not dest.netloc.isascii():
+                    break
+                canonical = extract_link(f"https://{dest.netloc}{dest.path}")
+                if canonical and canonical.startswith(PIN):
+                    return canonical
+    except (ValueError, httpx.HTTPError, httpx.InvalidURL, TimeoutError):
+        pass
+    raise MediaError(failure)
+
+
 def download_command(link: str) -> list[str]:
     youtube = link.startswith(SHORTS)
+    extractors = "youtube" if youtube else "pinterest" if link.startswith(PIN) else r"tiktok,vm\.tiktok,instagram"
     # Preserve the separate audio stream if a ready-to-send MP4 is unavailable.
     # A bare video-only format is never the final choice for YouTube.
     formats = (
@@ -87,7 +119,7 @@ def download_command(link: str) -> list[str]:
     return [
         sys.executable, "-m", "yt_dlp",
         "--ignore-config", "--no-cache-dir", "--no-plugin-dirs",
-        "--use-extractors", "youtube" if youtube else r"tiktok,vm\.tiktok,instagram",
+        "--use-extractors", extractors,
         *(["--match-filters", "!is_live & duration <=? 181"] if youtube else []),
         "--no-playlist", "--playlist-items", "1",
         "--socket-timeout", "12", "--retries", "1", "--fragment-retries", "1",
@@ -109,6 +141,8 @@ async def download(
     link: str, folder: Path, *, on_compress: Callable[[], Awaitable[None]] | None = None,
     on_source: Callable[[str], None] | None = None,
 ) -> Path:
+    if link.startswith(PIN_SHORT):
+        link = await resolve_pin(link)
     if link.startswith(SHARE):
         try:
             link = await resolve_share(link)
@@ -135,6 +169,7 @@ async def download(
     path = folder / "clip.mp4"
     if code or not path.is_file() or not path.stat().st_size:
         service = ("YouTube" if link.startswith(SHORTS) else
+                   "Pinterest" if link.startswith(PIN) else
                    "Instagram" if "instagram.com/" in link else "TikTok")
         reason, message = _explain(output.lower(), code, service)
         try:
@@ -147,6 +182,8 @@ async def download(
         # rate limit, size limit, or an error while preparing an existing file.
         if service == "Instagram" and reason in {"login_redirect", "empty_media", "extractor", "format"}:
             raise InstagramPageUnavailable(message)
+        if service == "Pinterest" and reason in {"no_video", "format", "extractor"}:
+            raise NoVideoFormat("В этом пине не нашлось доступного видео. Пришли ссылку на видеопин.")
         if reason in {"no_video", "format", "extractor"}:
             raise NoVideoFormat(message)
         raise MediaError(message)
@@ -310,7 +347,7 @@ def _explain(data: bytes, code: int, site: str) -> tuple[str, str]:
         return "empty_media", f"{site} не вернул данные ролика. Попробуй другую публичную ссылку."
     if any(s in data for s in (b"login page", b"login required", b"log in to")):
         return "login", f"{site} запросил вход. Бот может скачать только видео, доступные без авторизации."
-    if b"no video in this post" in data:
+    if b"no video in this post" in data or b"no video formats found" in data:
         return "no_video", "В этой публикации загрузчик не нашёл видео."
     if b"requested format is not available" in data or b"no video formats" in data:
         return "format", "Загрузчик не нашёл подходящий формат видео для Telegram."
