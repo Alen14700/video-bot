@@ -19,11 +19,12 @@ from telegram.error import BadRequest, InvalidToken, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from album_send import send_album
-from links import PIN, PIN_SHORT, extract_link
+from links import PIN, PIN_SHORT, THREADS, extract_link
 from media import InstagramPageUnavailable, MediaError, NoVideoFormat, _ffmpeg_input, _run, download, resolve_pin
 from post_download import (
     BackupAvailable, direct_video_url, download_pin, download_post, download_public_video, is_candidate,
 )
+from threads_post import download_threads
 
 # The total includes active jobs. Only encoding needs exclusive access.
 PARALLEL_LIMIT = 5
@@ -38,11 +39,12 @@ VideoCache = dict[tuple[int, str], tuple[float, str, str | None]]
 def release() -> str:
     commit = os.getenv("RENDER_GIT_COMMIT", "").strip()
     revision = " · " + commit[:7] if re.fullmatch("[a-fA-F0-9]{7,64}", commit) else ""
-    return "VideoBot 4.1 · Pinterest" + revision
+    return "VideoBot 4.2 · Threads" + revision
 
 
 HELP = (
-    "Пришли ссылку на YouTube Shorts, видеопин Pinterest или открытое фото, видео или карусель из TikTok или Instagram. "
+    "Пришли ссылку на YouTube Shorts, видеопин Pinterest или пост с видео из Threads. "
+    "Из TikTok и Instagram скачиваю открытые фото, видео и карусели. "
     "Фото и видео из поста пришлю вместе и в исходном порядке. "
     "Если их больше 10, разобью на несколько альбомов.\n\n"
     "В приложении выбери «Поделиться» → «Копировать ссылку». "
@@ -333,6 +335,7 @@ def remember_video(job: Job, sent: Message, caption: str | None) -> None:
         r"https://www\.(?:instagram\.com/(?:reels?|tv)/[\w-]{1,28}/"
         r"|youtube\.com/shorts/[A-Za-z0-9_-]{11}"
         r"|pinterest\.com/pin/[0-9]{1,24}/"
+        r"|threads\.com/(?:@[\w.]{1,30}/post|t)/[\w-]{1,28}"
         r"|tiktok\.com/@[\w.-]{1,64}/video/\d{1,20})", job.link, re.ASCII
     ):
         return
@@ -419,7 +422,14 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
                 await job.progress("Сжимаю видео для Telegram… Это может занять несколько минут.")
 
             try:
-                if job.use_backup:
+                if link.startswith(THREADS):
+                    clips = await download_threads(link, folder, encoder, on_compress=on_compress,
+                                                   on_source=on_source)
+                    if len(clips) > 1:
+                        await send_post(link, [("video", clip) for clip in clips])
+                        return
+                    path = clips[0]
+                elif job.use_backup:
                     path = await download_public_video(
                         link, folder, on_compress=on_compress, use_backup=True, on_source=on_source,
                     )

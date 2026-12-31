@@ -73,7 +73,7 @@ def direct_video_url(link: str, url: str) -> bool:
             ord(ch) <= 32 or ord(ch) == 127 for ch in url):
         return False
     host = urlsplit(link).hostname
-    if host in _IG_PAGES:
+    if host in _IG_PAGES or host == "www.threads.com":
         domains = _IG_CDN
     elif host == "www.pinterest.com":
         domains = ("pinimg.com",)

@@ -12,7 +12,7 @@ _LINK = re.compile(
     r"(?<![\w./:@=+%-])(?:https://)?"
     r"((?:(?:www|m|vm|vt)\.)?(?:tiktok|instagram)\.com"
     r"|(?:(?:www|m)\.)?youtube\.com|(?:www\.)?youtu\.be"
-    rf"|pin\.it|{_PIN_HOST})"
+    rf"|pin\.it|{_PIN_HOST}|(?:www\.|m\.)?threads\.(?:com|net))"
     r"""(/[^\s<>"«»]+)""",
     re.IGNORECASE,
 )
@@ -24,6 +24,8 @@ _SHARE = re.compile(r"/share/(?:(?:reel|p)/)?[\w-]{1,64}", re.ASCII)
 SHORTS = "https://www.youtube.com/shorts/"
 PIN = "https://www.pinterest.com/pin/"
 PIN_SHORT = "https://pin.it/"
+THREADS = "https://www.threads.com/"
+_THREAD_POST = re.compile(r"/(@[\w.]{1,30}/post|t)/([\w-]{1,28})(?:/embed)?", re.ASCII)
 
 
 def extract_link(text: str) -> str | None:
@@ -36,7 +38,11 @@ def extract_link(text: str) -> str | None:
             continue
         path = path.rstrip(".,!;:)]}…'”").removesuffix("/")
 
-        if host == "pin.it":
+        if host.endswith(("threads.com", "threads.net")):
+            thread = _THREAD_POST.fullmatch(path)
+            if thread:
+                return f"{THREADS}{thread[1]}/{thread[2]}"
+        elif host == "pin.it":
             if re.fullmatch(r"/[a-zA-Z0-9_-]{1,64}", path):
                 return PIN_SHORT + path[1:]
         elif re.fullmatch(_PIN_HOST, host, re.ASCII):
