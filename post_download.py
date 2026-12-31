@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from html.parser import HTMLParser
 from pathlib import Path
 import re
 import ssl
@@ -62,6 +63,25 @@ def _allowed(url: str, domains: tuple[str, ...], media: bool) -> bool:
         return host in domains or (media and any(host.endswith("." + d) for d in domains))
     except ValueError:
         return False
+
+
+def direct_video_url(link: str, url: str) -> bool:
+    """Allow Telegram to fetch unmodified MP4s only from known platform CDNs."""
+    if not url or len(url) > 4096 or not url.isascii() or "#" in url or any(
+            ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        return False
+    host = urlsplit(link).hostname
+    if host in _IG_PAGES:
+        domains = _IG_CDN
+    elif host in _TT_PAGES:
+        domains = tuple(d for d in _TT_CDN if d != "tiktok.com")
+    else:
+        return False
+    if not _allowed(url, domains, True):
+        return False
+    parsed = urlsplit(url)
+    return bool(re.fullmatch(r"[A-Za-z0-9.-]+", parsed.netloc)
+                and parsed.path.lower().endswith(".mp4"))
 
 
 @asynccontextmanager
@@ -167,25 +187,57 @@ async def _widget_urls(client: httpx.AsyncClient, code: str) -> list[str]:
     return []
 
 
+class _FxPage(HTMLParser):
+    """Read only Open Graph metadata. Do not execute scripts or follow links."""
+
+    def __init__(self):
+        super().__init__()
+        self.tags: dict[str, str] = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "meta":
+            values = dict(attrs)
+            prop = (values.get("property") or "").lower()
+            if prop in {"og:url", "og:video", "og:video:secure_url", "og:video:type"}:
+                self.tags.setdefault(prop, values.get("content") or "")
+
+
 async def _backup_url(client: httpx.AsyncClient, code: str) -> str:
-    # Called only after the user explicitly selects this particular public Reel.
-    response = await client.head(f"https://d.oginstagram.com/reel/{code}/",
-                                 headers={"User-Agent": "VideoBot/1.0"}, follow_redirects=False)
-    if not response.is_redirect:
-        response.raise_for_status()
-        raise MediaError(_INVALID)
-    url = response.headers.get("location", "")
-    if (len(url) > 16384 or not url.isascii() or "#" in url
-            or any(ord(c) <= 32 or ord(c) == 127 for c in url)
-            or not _allowed(url, _IG_CDN, True)):
-        raise MediaError(_INVALID)
+    # Only the public shortcode is sent once the user taps the backup command.
+    headers = {"User-Agent": "VideoBot/3.0 (Open Graph metadata)", "Accept": "text/html"}
+    page = _FxPage()
+    async with asyncio.timeout(18):
+        async with client.stream("GET", f"https://ig.mynameistito.com/reel/{code}/",
+                                 headers=headers, follow_redirects=False) as response:
+            response.raise_for_status()
+            if not response.headers.get("content-type", "").lower().startswith("text/html"):
+                raise MediaError(_INVALID)
+            raw = bytearray()
+            async for chunk in response.aiter_bytes(32768):
+                if len(raw) + len(chunk) > 512_000:
+                    raise MediaError(_INVALID)
+                raw.extend(chunk)
     client.cookies.clear()
-    return url
+    page.feed(raw.decode("utf-8", errors="replace"))
+    page.close()
+    original = page.tags.get("og:url", "")
+    match = re.fullmatch(
+        r"https://(?:www\.)?instagram\.com/(?:[\w.]{1,30}/)?(?:reels?|p)/([\w-]{1,28})/?",
+        original, re.ASCII,
+    )
+    if not match or match[1] != code or page.tags.get("og:video:type", "").lower() != "video/mp4":
+        raise MediaError(_INVALID)
+    for field in ("og:video:secure_url", "og:video"):
+        url = page.tags.get(field, "")
+        if direct_video_url(original, url):
+            return url
+    raise MediaError(_INVALID)
 
 
 async def download_public_video(
     link: str, folder: Path, *, on_compress: Callable[[], Awaitable[None]] | None = None,
     use_backup: bool = False,
+    on_source: Callable[[str], None] | None = None,
 ) -> Path:
     """Fetch a verified public MP4. Third-party resolution is always opt-in."""
     match = re.fullmatch(r"https://www\.instagram\.com/(?:reels?|p|tv)/([A-Za-z0-9_-]{1,64})/", link)
@@ -193,7 +245,7 @@ async def download_public_video(
     if not match or (use_backup and not backup_code):
         raise MediaError(_PUBLIC_UNAVAILABLE)
     path = folder / "player.mp4"
-    source = "oginstagram" if use_backup else "embed"
+    source = "fxinstagram" if use_backup else "embed"
     log = f"media site=Instagram source={source}"
     step = "page"
     try:
@@ -233,7 +285,16 @@ async def download_public_video(
         if status == 429:
             raise MediaError("Сервис ограничил частоту запросов. Попробуй позже.") from None
         if use_backup:
-            raise MediaError("OGInstagram не смог предоставить доступное видео. Попробуй позже.") from None
+            reason = {
+                "page": "FxInstagram не вернул ссылку на этот ролик.",
+                "file": "FxInstagram нашёл ролик, но сервер Instagram не отдал файл.",
+                "verify": "Файл получен, но в нём не удалось прочитать видео.",
+            }[step]
+            if isinstance(status, int):
+                reason += f" Ответ сервера — {status}."
+            elif isinstance(error, (TimeoutError, httpx.TimeoutException)):
+                reason += " Время ожидания истекло."
+            raise MediaError(reason) from None
         if step in {"file", "verify"}:
             raise MediaError(
                 "Публичный плеер Instagram показал ролик, но получить исправный MP4 не удалось. "
@@ -241,6 +302,8 @@ async def download_public_video(
             ) from None
         raise MediaError(_PUBLIC_UNAVAILABLE) from None
     print(f"{log} status=ok", flush=True)
+    if on_source and path.stat().st_size <= MAX_BYTES:
+        on_source(url)
     return await prepare_video(path, on_compress=on_compress)
 
 

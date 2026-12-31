@@ -21,18 +21,24 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 from album_send import send_album
 from links import extract_link
 from media import InstagramPageUnavailable, MediaError, NoVideoFormat, _ffmpeg_input, _run, download
-from post_download import BackupAvailable, download_post, download_public_video, is_candidate
+from post_download import (
+    BackupAvailable, direct_video_url, download_post, download_public_video, is_candidate,
+)
 
 # The total includes active jobs. Only encoding needs exclusive access.
 PARALLEL_LIMIT = 5
 QUEUE_LIMIT = 100
 BACKUP_TTL = 15 * 60
+FILE_ID_TTL = 60 * 60
+MAX_FILE_IDS = 500
+MAX_URL_BYTES = 20_000_000
+VideoCache = dict[tuple[int, str], tuple[float, str, str | None]]
 
 
 def release() -> str:
     commit = os.getenv("RENDER_GIT_COMMIT", "").strip()
     revision = " · " + commit[:7] if re.fullmatch("[a-fA-F0-9]{7,64}", commit) else ""
-    return "Reels 2" + revision
+    return "Reels 3" + revision
 
 
 HELP = (
@@ -59,6 +65,7 @@ class Job:
     initial_queue_position: int  # Zero means the job received a slot immediately.
     backups: dict[tuple[int, int], tuple[float, str]] = field(default_factory=dict)
     use_backup: bool = False
+    videos: VideoCache = field(default_factory=dict)
     album_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     accepted: float = field(default_factory=time.monotonic)
     notified: asyncio.Event = field(default_factory=asyncio.Event)
@@ -71,7 +78,7 @@ class Job:
     @property
     def start_notice(self) -> str:
         if self.use_backup:
-            return "Проверяю ссылку через OGInstagram…"
+            return "Проверяю ссылку через FxInstagram…"
         return "Проверяю публикацию…" if is_candidate(self.link) else "Скачиваю видео…"
 
     def offer_backup(self) -> str:
@@ -83,7 +90,7 @@ class Job:
         self.backups[key] = (time.monotonic() + BACKUP_TTL, self.link)
         return (
             "Публичный плеер Instagram не дал ссылку на видео.\n\n"
-            "Если ролик доступен без входа, его можно запросить через OGInstagram. "
+            "Если ролик доступен без входа, его можно запросить через FxInstagram. "
             "Сервис получит только код ролика.\n\n"
             f"Нажми /backup_{key[1]} в течение 15 минут."
         )
@@ -174,7 +181,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
            for j in jobs):
         return
     job = Job(message, link, max(0, len(jobs) + 1 - PARALLEL_LIMIT),
-              backups=backups, use_backup=bool(request))
+              backups=backups, use_backup=bool(request), videos=context.bot_data["videos"])
     if len(jobs) >= QUEUE_LIMIT:
         await message.reply_text(
             f"Очередь заполнена. Уже принято {QUEUE_LIMIT} ссылок. "
@@ -272,21 +279,23 @@ async def without_sound(path: Path) -> bool:
         return False
 
 
-async def upload(job: Job, path: Path, *, document: bool = False, caption: str | None = None) -> None:
+async def upload(job: Job, media: Path | str, *, document: bool = False,
+                 caption: str | None = None) -> Message:
     # Retry a short explicit rate limit once. Never replay an ambiguous
     # network timeout, since Telegram may already have delivered the file.
     send = job.message.reply_document if document else job.message.reply_video
     options = {} if document else {"supports_streaming": True}
     if caption:
         options["caption"] = caption
+    options.update(reply_parameters=job.reply_to, write_timeout=120, read_timeout=60)
     for attempt in range(2):
         try:
-            with path.open("rb") as video:
-                await send(
-                    InputFile(video, filename="video.mp4", read_file_handle=False),
-                    reply_parameters=job.reply_to, write_timeout=120, read_timeout=60, **options,
+            if isinstance(media, str):
+                return await send(media, **options)
+            with media.open("rb") as video:
+                return await send(
+                    InputFile(video, filename="video.mp4", read_file_handle=False), **options,
                 )
-            return
         except RetryAfter as error:
             delay = error.retry_after
             if isinstance(delay, timedelta):
@@ -294,6 +303,43 @@ async def upload(job: Job, path: Path, *, document: bool = False, caption: str |
             if attempt or delay > 60:
                 raise
             await asyncio.sleep(delay + 0.2)
+    raise RuntimeError("Missing Telegram response")
+
+
+async def reuse_video(job: Job) -> bool:
+    """A Telegram file_id is scoped to this bot, chat and exact canonical link."""
+    now = time.monotonic()
+    cache = job.videos
+    while cache and next(iter(cache.values()))[0] <= now:
+        cache.pop(next(iter(cache)))
+    key = (job.message.chat_id, job.link)
+    entry = cache.get(key)
+    if not entry:
+        return False
+    _, file_id, caption = entry
+    try:
+        await upload(job, file_id, caption=caption)
+    except BadRequest:
+        if cache.get(key) == entry:
+            cache.pop(key, None)
+        print("media delivery=file_id status=rejected", flush=True)
+        return False
+    return True
+
+
+def remember_video(job: Job, sent: Message, caption: str | None) -> None:
+    # Skip short redirects and ambiguous posts that can resolve to slides.
+    if not sent.video or not re.fullmatch(
+        r"https://www\.(?:instagram\.com/(?:reels?|tv)/[\w-]{1,28}/"
+        r"|tiktok\.com/@[\w.-]{1,64}/video/\d{1,20})", job.link, re.ASCII
+    ):
+        return
+    cache = job.videos
+    key = (job.message.chat_id, job.link)
+    cache.pop(key, None)
+    if len(cache) >= MAX_FILE_IDS:
+        cache.pop(next(iter(cache)))
+    cache[key] = (time.monotonic() + FILE_ID_TTL, sent.video.file_id, caption)
 
 
 async def process_video(job: Job, encoder: asyncio.Lock) -> None:
@@ -330,6 +376,12 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
         await job.progress(job.start_notice)
     mark("status")
 
+    if await reuse_video(job):
+        mark("send_video")
+        print(f"video_timing delivery=file_id send_video={timings['send_video']:.1f}s "
+              f"queue={waited:.1f}s", flush=True)
+        return
+
     with TemporaryDirectory(prefix="video-bot-") as temp:
         folder = Path(temp)
         checked_post = is_candidate(link)
@@ -346,6 +398,13 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
         # media.download calls on_compress only for large clips, immediately
         # before encoding. Release the lock on failure or before uploading.
         async with AsyncExitStack() as stack:
+            direct = None
+
+            def on_source(url: str) -> None:
+                nonlocal direct
+                if direct_video_url(link, url):
+                    direct = url
+
             async def on_compress():
                 mark("download")
                 if encoder.locked():
@@ -357,14 +416,16 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
             try:
                 if job.use_backup:
                     path = await download_public_video(
-                        link, folder, on_compress=on_compress, use_backup=True,
+                        link, folder, on_compress=on_compress, use_backup=True, on_source=on_source,
                     )
                 else:
-                    path = await download(link, folder, on_compress=on_compress)
+                    path = await download(link, folder, on_compress=on_compress, on_source=on_source)
             except InstagramPageUnavailable:
                 await job.progress("Проверяю публичный плеер Instagram…")
                 job.link = link  # keep the resolved Reel, never the original share code
-                path = await download_public_video(link, folder, on_compress=on_compress)
+                path = await download_public_video(
+                    link, folder, on_compress=on_compress, on_source=on_source,
+                )
             except NoVideoFormat:
                 # Some TikTok photo posts are shared as /@author/video/id.
                 # Only probe when the ordinary downloader found no video.
@@ -383,17 +444,32 @@ async def process_video(job: Job, encoder: asyncio.Lock) -> None:
         else:
             mark("download")
         caption = NO_SOUND if await without_sound(path) else None
-        try:
-            await upload(job, path, caption=caption)
-            mark("send_video")
-        except BadRequest:
-            mark("rejected_video")
-            # Telegram may accept an unusual MP4 codec only as a file.
-            await upload(job, path, document=True, caption=caption)
-            mark("send_document")
+        mark("audio_check")
+        sent = None
+        delivery = "upload"
+        # Bot API URL delivery has a smaller limit than multipart uploads.
+        # If Telegram expressly rejects a CDN URL, send our verified local file.
+        if direct and "compression" not in timings and path.stat().st_size <= MAX_URL_BYTES:
+            try:
+                sent = await upload(job, direct, caption=caption)
+                delivery = "url"
+                mark("send_video")
+            except BadRequest:
+                mark("rejected_url")
+        if sent is None:
+            try:
+                sent = await upload(job, path, caption=caption)
+                mark("send_video")
+            except BadRequest:
+                mark("rejected_video")
+                delivery = "document"
+                sent = await upload(job, path, document=True, caption=caption)
+                mark("send_document")
+        remember_video(job, sent, caption)
         # Only report successful deliveries, without URLs or user data.
         durations = " ".join(f"{key}={value:.1f}s" for key, value in timings.items())
-        print(f"video_timing {durations} size_mb={path.stat().st_size/1_000_000:.1f}", flush=True)
+        print(f"video_timing delivery={delivery} {durations} "
+              f"size_mb={path.stat().st_size/1_000_000:.1f}", flush=True)
 
 
 async def ready(app: Application):
@@ -407,7 +483,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 def build_app(token: str, allowed: set[int]) -> Application:
     app = Application.builder().token(token).concurrent_updates(8).post_init(ready).build()
-    app.bot_data.update(jobs=[], encoder=asyncio.Lock(), allowed=allowed, backups={})
+    app.bot_data.update(jobs=[], encoder=asyncio.Lock(), allowed=allowed, backups={}, videos={})
     print(f"video_bot release={release()}", flush=True)
     private = filters.ChatType.PRIVATE
     app.add_handler(CommandHandler("id", show_id, filters=private))

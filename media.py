@@ -85,6 +85,10 @@ def download_command(link: str) -> list[str]:
         ),
         "-S", "vcodec:h264,acodec:aac,res:1080",
         "--merge-output-format", "mp4",
+        # Only use a single HTTPS source for direct delivery. Multiple streams
+        # have a composite protocol and must be sent as the local merged file.
+        "--print", "after_move:direct-source:%(protocol)s:%(ext)s:%(url)s",
+        "--no-simulate",
         "--no-progress", "--no-warnings", "--no-color",
         "-o", "clip.%(ext)s", "--", link,
     ]
@@ -92,6 +96,7 @@ def download_command(link: str) -> list[str]:
 
 async def download(
     link: str, folder: Path, *, on_compress: Callable[[], Awaitable[None]] | None = None,
+    on_source: Callable[[str], None] | None = None,
 ) -> Path:
     if link.startswith(SHARE):
         try:
@@ -133,6 +138,10 @@ async def download(
         if reason in {"no_video", "format", "extractor"}:
             raise NoVideoFormat(message)
         raise MediaError(message)
+    if on_source and path.stat().st_size <= MAX_BYTES:
+        matches = re.findall(rb"^direct-source:https:mp4:(https://[!-~]+)\r?$", output, re.M)
+        if len(matches) == 1:
+            on_source(matches[0].decode("ascii"))
     return await prepare_video(path, on_compress=on_compress)
 
 
